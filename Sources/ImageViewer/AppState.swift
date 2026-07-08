@@ -1076,6 +1076,9 @@ final class AppState: ObservableObject {
         }
 
         selectedIndex = newIdx
+        // Manual navigation resets the slideshow countdown so the full interval
+        // elapses from the newly shown image instead of firing on the old deadline.
+        if slideshowActive { startSlideshowTask() }
         let urls = imageURLs
         if urls.indices.contains(newIdx - 1) { ImageLoader.prefetch(for: urls[newIdx - 1]) }
         if urls.indices.contains(newIdx + 1) { ImageLoader.prefetch(for: urls[newIdx + 1]) }
