@@ -35,6 +35,7 @@ A fast, native macOS image gallery and viewer built with Swift and SwiftUI. No X
 - Image info overlay (**I**) — filename, pixel dimensions, file size, date modified
 - Metadata sheet (**M**) — full ImageIO metadata (General, TIFF, EXIF, GPS, IPTC, PNG); ComfyUI workflow images show parsed model, generation, and prompt sections; every field has a copy-to-clipboard button
 - Right-click context menu with the same actions as the gallery thumbnail menu
+- Shuffle toggle in the top-right corner — when on, Next jumps to a random image (Prev walks back through visited images); also drives the slideshow
 - Play/pause slideshow button in the top-right corner (**Cmd+P**)
 - Trash button in the top-right corner
 - Returns to gallery scrolled to the current image
@@ -43,7 +44,7 @@ A fast, native macOS image gallery and viewer built with Swift and SwiftUI. No X
 - Press **Cmd+P** to start/stop a slideshow (or use the play/pause button in the full-image toolbar)
 - Crossfade transition between images on auto-advance; instant cut on manual navigation
 - Adjustable interval (0.5s minimum) via controls overlay
-- Shuffle mode — randomly selects the next image instead of advancing sequentially
+- Shuffle mode (top-right toggle) — randomly selects the next image instead of advancing sequentially; the same toggle also shuffles ordinary Next/Prev navigation
 - Ken Burns pan & zoom effect — portrait images pan top-to-bottom, landscape pan left-to-right
 
 ### Delete / Trash

@@ -163,6 +163,20 @@ struct FullImageView: View {
 					.help("Full metadata (m)")
 
 					Button {
+						state.toggleShuffle()
+					} label: {
+						Image(systemName: "shuffle")
+							.font(.system(size: 18, weight: .medium))
+							.foregroundStyle(state.shuffleEnabled ? Color.accentColor : .white)
+							.frame(width: 40, height: 40)
+							.background(.ultraThinMaterial.opacity(0.7), in: Circle())
+					}
+					.buttonStyle(.plain)
+					.help(state.shuffleEnabled ? "Shuffle on — Next jumps to a random image" : "Shuffle off")
+					.accessibilityLabel("Shuffle")
+					.accessibilityValue(state.shuffleEnabled ? "On" : "Off")
+
+					Button {
 						state.toggleSlideshow()
 					} label: {
 						Image(systemName: state.slideshowActive ? "pause.fill" : "play.fill")
@@ -440,7 +454,8 @@ struct NavArrow: View {
 	@State private var hovering = false
 
 	var isVisible: Bool {
-		direction == .prev
+		if state.shuffleEnabled { return state.imageURLs.count > 1 }
+		return direction == .prev
 			? state.selectedIndex > 0
 			: state.selectedIndex < state.imageURLs.count - 1
 	}

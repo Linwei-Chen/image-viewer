@@ -138,7 +138,7 @@ final class AppState: ObservableObject {
     @Published var slideshowActive: Bool = false
     @Published var slideshowInterval: Double
     @Published var kenBurnsEnabled: Bool
-    @Published var slideshowShuffle: Bool
+    @Published var shuffleEnabled: Bool
     /// Set to true by the slideshow timer so FullImageView knows to crossfade.
     /// Consumed (reset) at the start of each FullImageView task.
     @Published var isSlideshowTransition: Bool = false
@@ -179,6 +179,9 @@ final class AppState: ObservableObject {
     /// multiple open windows don't cross-contaminate each other's state.
     weak var associatedWindow: NSWindow?
     private var slideshowTask: Task<Void, Never>?
+    /// Visited-image stack used to walk back through shuffled navigation.
+    /// Stores URLs (not indices) so it survives folder reloads and deletions.
+    private var shuffleHistory: [URL] = []
     private var lastSizedURLs: [URL] = []
     private var folderWatchSource: DispatchSourceFileSystemObject?
     private var folderWatchFd: Int32 = -1
@@ -232,7 +235,7 @@ final class AppState: ObservableObject {
         slideshowInterval = stored > 0 ? stored : 3.0
         kenBurnsEnabled = ud.object(forKey: UDKey.kenBurnsEnabled) != nil
             ? ud.bool(forKey: UDKey.kenBurnsEnabled) : true   // on by default
-        slideshowShuffle = ud.bool(forKey: UDKey.slideshowShuffle)
+        shuffleEnabled = ud.bool(forKey: UDKey.slideshowShuffle)
         recentFolders = (ud.stringArray(forKey: UDKey.recentFolders) ?? [])
             .map { URL(fileURLWithPath: $0) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
@@ -703,11 +706,8 @@ final class AppState: ObservableObject {
                 await MainActor.run {
                     guard self.slideshowActive else { return }
                     self.isSlideshowTransition = true
-                    if self.slideshowShuffle, self.imageURLs.count > 1 {
-                        var next: Int
-                        repeat { next = Int.random(in: 0..<self.imageURLs.count) }
-                        while next == self.selectedIndex
-                        self.selectedIndex = next
+                    if self.shuffleEnabled, self.imageURLs.count > 1 {
+                        self.selectedIndex = self.randomIndexAvoidingCurrent()
                     } else {
                         let next = self.selectedIndex + 1
                         self.selectedIndex = next >= self.imageURLs.count ? 0 : next
@@ -718,8 +718,17 @@ final class AppState: ObservableObject {
     }
 
     func toggleShuffle() {
-        slideshowShuffle.toggle()
-        UserDefaults.standard.set(slideshowShuffle, forKey: UDKey.slideshowShuffle)
+        shuffleEnabled.toggle()
+        UserDefaults.standard.set(shuffleEnabled, forKey: UDKey.slideshowShuffle)
+    }
+
+    /// Picks a random image index different from the currently selected one.
+    /// Returns the current index unchanged when there are fewer than two images.
+    private func randomIndexAvoidingCurrent() -> Int {
+        guard imageURLs.count > 1 else { return selectedIndex }
+        var r = selectedIndex
+        while r == selectedIndex { r = Int.random(in: 0..<imageURLs.count) }
+        return r
     }
 
     func setSlideshowInterval(_ interval: Double) {
@@ -1042,8 +1051,30 @@ final class AppState: ObservableObject {
     // MARK: - Navigation
 
     func navigate(_ delta: Int, keyboard: Bool = false) {
-        let newIdx = max(0, min(imageURLs.count - 1, selectedIndex + delta))
+        guard !imageURLs.isEmpty else { return }
         keyboardNavigated = keyboard
+
+        let newIdx: Int
+        if shuffleEnabled && imageURLs.count > 1 {
+            if delta > 0 {
+                // Forward: remember where we are, then jump to a fresh random image.
+                if imageURLs.indices.contains(selectedIndex) {
+                    shuffleHistory.append(imageURLs[selectedIndex])
+                    if shuffleHistory.count > 200 { shuffleHistory.removeFirst(shuffleHistory.count - 200) }
+                }
+                newIdx = randomIndexAvoidingCurrent()
+            } else {
+                // Back: pop history until we find an image that still exists.
+                var target: Int? = nil
+                while let url = shuffleHistory.popLast() {
+                    if let idx = imageURLs.firstIndex(of: url) { target = idx; break }
+                }
+                newIdx = target ?? randomIndexAvoidingCurrent()
+            }
+        } else {
+            newIdx = max(0, min(imageURLs.count - 1, selectedIndex + delta))
+        }
+
         selectedIndex = newIdx
         let urls = imageURLs
         if urls.indices.contains(newIdx - 1) { ImageLoader.prefetch(for: urls[newIdx - 1]) }
