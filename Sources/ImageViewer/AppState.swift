@@ -1258,14 +1258,22 @@ final class AppState: ObservableObject {
     private static func sort(_ urls: [URL], by option: SortOption,
                              dateCache: [URL: Date], sizeCache: [URL: Int] = [:]) -> [URL] {
         switch option {
-        case .nameAZ:
-            return urls.sorted {
-                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        case .nameAZ, .nameZA:
+            // Keep each folder's media together: compare the containing folder
+            // first (natural path order, top-level files first), then the file
+            // name within the folder. No-op for non-recursive scans.
+            let asc = option == .nameAZ
+            let keyed = urls.map {
+                (folder: $0.deletingLastPathComponent().path,
+                 name: $0.lastPathComponent,
+                 url: $0)
             }
-        case .nameZA:
-            return urls.sorted {
-                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending
-            }
+            return keyed.sorted { a, b in
+                let c = a.folder.localizedStandardCompare(b.folder)
+                if c != .orderedSame { return c == .orderedAscending }
+                let n = a.name.localizedStandardCompare(b.name)
+                return asc ? n == .orderedAscending : n == .orderedDescending
+            }.map(\.url)
         case .newestFirst, .oldestFirst:
             return urls.sorted {
                 let d0 = dateCache[$0] ?? .distantPast
