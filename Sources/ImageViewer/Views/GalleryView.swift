@@ -202,6 +202,27 @@ struct GalleryView: View {
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
             .frame(maxWidth: 220)
 
+            // Media-type quick filter: All / Images / Videos
+            HStack(spacing: 2) {
+                ForEach(MediaFilter.allCases) { f in
+                    Button {
+                        state.mediaFilter = f
+                    } label: {
+                        Image(systemName: f.icon)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(state.mediaFilter == f ? AnyShapeStyle(.tint) : AnyShapeStyle(.white.opacity(0.75)))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(state.mediaFilter == f ? Color.white.opacity(0.18) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show \(f.label.lowercased()) only")
+                }
+            }
+            .padding(3)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+
             Spacer()
 
             HStack(spacing: 6) {

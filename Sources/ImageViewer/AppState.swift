@@ -8,6 +8,29 @@ enum ViewMode: Equatable {
     case fullImage
 }
 
+/// Quick media-type filter for the gallery toolbar.
+enum MediaFilter: String, CaseIterable, Identifiable, Codable {
+    case all, images, videos
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all:    return "All"
+        case .images: return "Images"
+        case .videos: return "Videos"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .all:    return "square.grid.2x2"
+        case .images: return "photo"
+        case .videos: return "film"
+        }
+    }
+}
+
 enum SortOption: String, CaseIterable, Identifiable, Codable {
     case nameAZ        = "Name (A → Z)"
     case nameZA        = "Name (Z → A)"
@@ -35,6 +58,8 @@ final class AppState: ObservableObject {
         var sortOption: SortOption
         var searchText: String
         var filterFileType: String?
+        /// Optional so settings saved before this feature still decode.
+        var mediaFilter: MediaFilter?
         var filterDateFrom: Date?
         var filterDateTo: Date?
         var showFavoritesOnly: Bool
@@ -120,6 +145,9 @@ final class AppState: ObservableObject {
     @Published var filterFileType: String? = nil {
         didSet { guard !restoringSettings else { return }; scheduleFilter() }
     }
+    @Published var mediaFilter: MediaFilter = .all {
+        didSet { guard !restoringSettings, mediaFilter != oldValue else { return }; scheduleFilter() }
+    }
     @Published var filterDateFrom: Date? = nil {
         didSet { guard !restoringSettings else { return }; scheduleFilter() }
     }
@@ -174,6 +202,10 @@ final class AppState: ObservableObject {
     private var fileSizeCache: [URL: Int] = [:]
     private var _availableFileTypes: [String]? = nil
     private(set) var currentFolder: URL?
+
+    /// (systemUptime, deltaY) of the last synthetic scroll event posted by the
+    /// gallery accelerator — used to recognize and pass through our own event.
+    private var lastFastScrollPost: (TimeInterval, CGFloat) = (0, .greatestFiniteMagnitude)
 
     private var keyMonitor: Any?
     private var scrollMonitor: Any?
@@ -349,6 +381,7 @@ final class AppState: ObservableObject {
                 sortOption        = saved.sortOption
                 searchText        = saved.searchText
                 filterFileType    = saved.filterFileType
+                mediaFilter       = saved.mediaFilter ?? .all
                 filterDateFrom    = saved.filterDateFrom
                 filterDateTo      = saved.filterDateTo
                 showFavoritesOnly = saved.showFavoritesOnly
@@ -411,6 +444,7 @@ final class AppState: ObservableObject {
     private func applyFiltersNow(resetSelection: Bool = false, preserveURL: URL? = nil) {
         let text      = searchText.lowercased()
         let ext       = filterFileType
+        let media     = mediaFilter
         let from      = filterDateFrom
         let to        = filterDateTo
         let favs      = favoriteURLs
@@ -418,6 +452,12 @@ final class AppState: ObservableObject {
         let cache     = modDateCache
 
         var filtered = sortedURLs
+
+        switch media {
+        case .all:    break
+        case .images: filtered = filtered.filter { !FolderScanner.isVideo($0) }
+        case .videos: filtered = filtered.filter { FolderScanner.isVideo($0) }
+        }
 
         let lowerNames: [URL: String] = text.isEmpty ? [:] :
             Dictionary(uniqueKeysWithValues: sortedURLs.map { ($0, $0.lastPathComponent.lowercased()) })
@@ -483,13 +523,14 @@ final class AppState: ObservableObject {
     }
 
     var hasActiveFilters: Bool {
-        !searchText.isEmpty || filterFileType != nil ||
+        !searchText.isEmpty || filterFileType != nil || mediaFilter != .all ||
         filterDateFrom != nil || filterDateTo != nil || showFavoritesOnly
     }
 
     func clearFilters() {
         searchText     = ""
         filterFileType = nil
+        mediaFilter    = .all
         filterDateFrom = nil
         filterDateTo   = nil
         showFavoritesOnly = false
@@ -508,6 +549,7 @@ final class AppState: ObservableObject {
             sortOption:        sortOption,
             searchText:        searchText,
             filterFileType:    filterFileType,
+            mediaFilter:       mediaFilter,
             filterDateFrom:    filterDateFrom,
             filterDateTo:      filterDateTo,
             showFavoritesOnly: showFavoritesOnly,
@@ -836,7 +878,39 @@ final class AppState: ObservableObject {
         }
 
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard let self, self.viewMode == .fullImage else { return event }
+            guard let self else { return event }
+
+            // Gallery: accelerate mouse-wheel scrolling so huge libraries can be
+            // traversed quickly (×5). Trackpad (precise) deltas pass through —
+            // swipes are already fast — and Option+wheel stays 1:1 for precision.
+            // Our own reposted event is recognized by (time window + delta match)
+            // and passed through, so it is never accelerated twice.
+            if self.viewMode == .gallery,
+               !event.hasPreciseScrollingDeltas,
+               event.scrollingDeltaY != 0,
+               !event.modifierFlags.contains(.option),
+               self.associatedWindow == nil || event.window == self.associatedWindow {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastFastScrollPost.0 < 1.0,
+                   abs(event.scrollingDeltaY - self.lastFastScrollPost.1) < 0.5 {
+                    return event   // the event we reposted below — let it through
+                }
+                let dy = event.scrollingDeltaY * 5
+                let dx = event.scrollingDeltaX * 5
+                if let src = CGEventSource(stateID: .combinedSessionState),
+                   let cg = CGEvent(scrollWheelEvent2Source: src, units: .pixel,
+                                    wheelCount: 2,
+                                    wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
+                    let mouse = NSEvent.mouseLocation
+                    let topH = NSScreen.screens.first?.frame.height ?? 0
+                    cg.location = CGPoint(x: mouse.x, y: topH - mouse.y)
+                    cg.post(tap: .cghidEventTap)
+                    self.lastFastScrollPost = (now, dy)
+                }
+                return nil
+            }
+
+            guard self.viewMode == .fullImage else { return event }
             guard self.associatedWindow == nil || event.window == self.associatedWindow else { return event }
 
             // The local monitor fires for every window in the app, including the
@@ -931,6 +1005,18 @@ final class AppState: ObservableObject {
         case 126:
             if opt { navigate(-selectedIndex, keyboard: true) }
             else   { navigate(-(masonryLayout ? masonryColumnCount : galleryColumnCount), keyboard: true) }
+            return true
+        case 116:   // PageDown — jump ~5 rows forward
+            navigate(+(masonryLayout ? masonryColumnCount : galleryColumnCount) * 5, keyboard: true)
+            return true
+        case 121:   // PageUp — jump ~5 rows back
+            navigate(-(masonryLayout ? masonryColumnCount : galleryColumnCount) * 5, keyboard: true)
+            return true
+        case 115:   // Home — first item
+            navigate(-selectedIndex, keyboard: true)
+            return true
+        case 119:   // End — last item
+            navigate(imageURLs.count - 1 - selectedIndex, keyboard: true)
             return true
         case 36, 49:        // Enter or Space — open image
             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
