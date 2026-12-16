@@ -31,6 +31,15 @@ struct ThumbnailCell: View {
                         .scaleEffect(0.7)
                         .frame(height: masonry ? (masonryHeight ?? 180) : nil)
                 }
+
+                // Play badge for video files
+                if FolderScanner.isVideo(url) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white.opacity(0.9), .black.opacity(0.35))
+                        .shadow(color: .black.opacity(0.5), radius: 3)
+                        .allowsHitTesting(false)
+                }
             }
             .frame(width: cellWidth, height: masonry ? masonryHeight : cellWidth)
             .clipShape(RoundedRectangle(cornerRadius: 6))

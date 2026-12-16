@@ -11,6 +11,19 @@ enum FolderScanner {
         "pef", "srw", "x3f", "3fr", "mef", "nrw", "rwl", "iiq",
     ]
 
+    static let videoExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "avi", "mkv", "webm", "mpg", "mpeg", "3gp",
+    ]
+
+    static func isVideo(_ url: URL) -> Bool {
+        videoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func isMedia(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return imageExtensions.contains(ext) || videoExtensions.contains(ext)
+    }
+
     /// Returns nil if the user cancelled, or (folder, images) if they confirmed.
     static func openPanelAndScan() async -> (folder: URL, images: [URL])? {
         await MainActor.run {
@@ -53,7 +66,7 @@ extension FolderScanner {
             else { return [] }
 
             return contents
-                .filter { FolderScanner.imageExtensions.contains($0.pathExtension.lowercased()) }
+                .filter { FolderScanner.isMedia($0) }
                 .sorted {
                     $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
                 }
@@ -71,7 +84,7 @@ extension FolderScanner {
         for case let url as URL in enumerator {
             guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey]),
                   vals.isRegularFile == true else { continue }
-            if FolderScanner.imageExtensions.contains(url.pathExtension.lowercased()) {
+            if FolderScanner.isMedia(url) {
                 results.append(url)
             }
         }

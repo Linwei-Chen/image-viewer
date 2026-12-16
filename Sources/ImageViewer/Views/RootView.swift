@@ -81,11 +81,13 @@ struct RootView: View {
         let urls = await FolderScanner.scan(directory: folder)
         state.zoomScale = 1.0
         state.panOffset = .zero
-        state.noImagesFound = urls.isEmpty
         state.folderVersion += 1
         await state.loadImages(urls, from: folder)
+        // Decide the view from the final image list, not the top-level scan:
+        // loadImages may have replaced it with a recursive scan that found images.
+        state.noImagesFound = state.imageURLs.isEmpty
         withAnimation {
-            state.viewMode = urls.isEmpty ? .folderPicker : .gallery
+            state.viewMode = state.imageURLs.isEmpty ? .folderPicker : .gallery
         }
     }
 
@@ -119,11 +121,13 @@ struct RootView: View {
 
         state.zoomScale = 1.0
         state.panOffset = .zero
-        state.noImagesFound = result.images.isEmpty
         state.folderVersion += 1
         await state.loadImages(result.images, from: result.folder)
+        // Decide the view from the final image list, not the panel's top-level scan:
+        // loadImages may have replaced it with a recursive scan that found images.
+        state.noImagesFound = state.imageURLs.isEmpty
         withAnimation {
-            state.viewMode = result.images.isEmpty ? .folderPicker : .gallery
+            state.viewMode = state.imageURLs.isEmpty ? .folderPicker : .gallery
         }
     }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVKit
 
 struct FullImageView: View {
 	@EnvironmentObject var state: AppState
@@ -13,6 +14,8 @@ struct FullImageView: View {
 	@State private var isLoading  = true
 	@State private var dragLive: CGSize = .zero
 	@State private var imageInfo: ImageInfo? = nil
+	/// nil = unknown/not checked; false = AVFoundation cannot decode (fallback UI).
+	@State private var videoPlayable: Bool? = nil
 
 	// Ken Burns local state — keeps animation separate from state.zoomScale/panOffset
 	// so that flipping kenBurnsActive to false instantly snaps the displayed zoom to fit.
@@ -27,6 +30,8 @@ struct FullImageView: View {
 		return state.imageURLs[state.selectedIndex]
 	}
 
+	private var isVideo: Bool { FolderScanner.isVideo(currentURL) }
+
 	// Effective zoom/pan accounting for whether Ken Burns owns the transform
 	private var effectiveZoom: CGFloat { kenBurnsActive ? kbZoom : state.zoomScale }
 	private var effectivePan: CGSize {
@@ -39,6 +44,15 @@ struct FullImageView: View {
 				if let meta = state.currentImageMetadata {
 					MetadataPanelView(metadata: meta, imageURL: currentURL)
 						.environmentObject(state)
+				} else if FolderScanner.isVideo(currentURL) {
+					VStack(spacing: 12) {
+						Image(systemName: "film")
+							.font(.system(size: 36))
+							.foregroundStyle(.secondary)
+						Text("Videos have no EXIF metadata")
+							.foregroundStyle(.secondary)
+					}
+					.frame(width: 400, height: 300)
 				} else {
 					VStack(spacing: 12) {
 						ProgressView()
@@ -69,8 +83,57 @@ struct FullImageView: View {
 					.opacity(1.0 - transitionOpacity)
 			}
 
+			// --- Inline video player (or fallback for undecodable containers) ---
+			if isVideo {
+				if videoPlayable == false {
+					VStack(spacing: 14) {
+						// Explicit white: the backdrop is always black, but the app
+						// may run under a light appearance, where .secondary is dark.
+						Image(systemName: "film.stack")
+							.font(.system(size: 52))
+							.foregroundStyle(.white.opacity(0.6))
+						Text("Opened in your default video player")
+							.font(.title3)
+							.foregroundStyle(.white.opacity(0.85))
+						Text(currentURL.pathExtension.uppercased() + " files that macOS cannot decode play in your default video player (VLC / IINA). Double-click here to come back.")
+							.font(.caption)
+							.foregroundStyle(.white.opacity(0.45))
+							.multilineTextAlignment(.center)
+						Button {
+							NSWorkspace.shared.open(currentURL)
+						} label: {
+							Label("Open Again", systemImage: "arrow.up.right.square")
+								.padding(.horizontal, 6)
+						}
+						.buttonStyle(.borderedProminent)
+						.controlSize(.large)
+					}
+						.frame(maxWidth: .infinity, maxHeight: .infinity)
+						.contentShape(Rectangle())
+						// Videos close on double-click too (single-click has no other meaning here).
+						.onTapGesture(count: 2) { state.returnToGallery() }
+					} else {
+						ZStack {
+							VideoPlayerHost(url: currentURL)
+								.id(currentURL)
+								.frame(maxWidth: .infinity, maxHeight: .infinity)
+							// Click layer: single-click = play/pause, double-click = back to gallery.
+							// The bottom band stays click-through so the floating controls
+							// (scrubber, buttons) remain usable.
+							VStack(spacing: 0) {
+								Color.clear
+									.contentShape(Rectangle())
+									.onTapGesture(count: 2) { state.returnToGallery() }
+									.onTapGesture(count: 1) { state.toggleActiveVideoPlayback() }
+								Color.clear
+									.frame(height: 96)
+									.allowsHitTesting(false)
+							}
+						}
+					}
+				}
 			// --- Incoming / current image ---
-			if let img = fullImage {
+			else if let img = fullImage {
 				Image(nsImage: img)
 					.resizable()
 					.aspectRatio(contentMode: .fit)
@@ -95,21 +158,23 @@ struct FullImageView: View {
 				.allowsHitTesting(false)
 			}
 
-			// Mouse handler
-			MouseEventHandler(
-				onDragLive: { offset in dragLive = offset },
-				onDragEnd: { offset in
-					if kenBurnsActive {
-						kbPan.width  += offset.width
-						kbPan.height += offset.height
-					} else {
-						state.panOffset.width  += offset.width
-						state.panOffset.height += offset.height
-					}
-					dragLive = .zero
-				},
-				onTap: { state.handleTapInFullImage() }
-			)
+			// Mouse handler — skipped for videos so the player receives clicks
+			if !isVideo {
+				MouseEventHandler(
+					onDragLive: { offset in dragLive = offset },
+					onDragEnd: { offset in
+						if kenBurnsActive {
+							kbPan.width  += offset.width
+							kbPan.height += offset.height
+						} else {
+							state.panOffset.width  += offset.width
+							state.panOffset.height += offset.height
+						}
+						dragLive = .zero
+					},
+					onTap: { state.handleTapInFullImage() }
+				)
+			}
 
 			// Nav arrows
 			NavArrow(direction: .prev)
@@ -362,6 +427,27 @@ struct FullImageView: View {
 			kbZoom = 1.0
 			kbPan  = .zero
 
+			// Videos: the inline player owns rendering; only load lightweight file info.
+			if FolderScanner.isVideo(currentURL) {
+				fullImage  = nil
+				isLoading  = false
+				videoPlayable = nil
+				state.zoomScale = 1.0
+				state.panOffset = .zero
+				state.currentImageMetadata  = nil
+				let playable = await ImageLoader.isPlayableVideo(currentURL)
+				guard !Task.isCancelled, FolderScanner.isVideo(currentURL),
+				      state.imageURLs.indices.contains(state.selectedIndex),
+				      state.imageURLs[state.selectedIndex] == currentURL else { return }
+				videoPlayable = playable
+				// Undecodable videos are handed to the default video player automatically.
+				if !playable { NSWorkspace.shared.open(currentURL) }
+				state.currentImagePixelSize = await ImageLoader.pixelSize(for: currentURL)
+				imageInfo = await ImageInfo.load(for: currentURL)
+				return
+			}
+			videoPlayable = nil
+
 			// Load image, info, pixel size and full metadata concurrently
 			async let img       = ImageLoader.fullImage(for: currentURL)
 			async let info      = ImageInfo.load(for: currentURL)
@@ -441,6 +527,48 @@ struct FullImageView: View {
 		kbPan  = .zero
 		outgoingImage = nil
 		transitionOpacity = 1.0
+	}
+}
+
+// MARK: - Inline video player
+
+/// Wraps AVPlayerView for the full-image view. The view is given `.id(url)`
+/// at the call site so each video gets a fresh player; the previous player is
+/// deallocated (and stops) when the view is replaced or the gallery is reopened.
+struct VideoPlayerHost: NSViewRepresentable {
+	let url: URL
+	@EnvironmentObject var state: AppState
+
+	final class Coordinator {
+		var player: AVPlayer?
+	}
+
+	func makeCoordinator() -> Coordinator { Coordinator() }
+
+	func makeNSView(context: Context) -> AVPlayerView {
+		let player = AVPlayer(url: url)
+		let view = AVPlayerView()
+		view.player = player
+		view.controlsStyle = .floating
+		view.videoGravity = .resizeAspect
+		view.autoresizingMask = [.width, .height]
+		context.coordinator.player = player
+		state.activeVideoPlayer = player
+		player.play()
+		return view
+	}
+
+	func updateNSView(_ nsView: AVPlayerView, context: Context) {
+		let currentAssetURL = (context.coordinator.player?.currentItem?.asset as? AVURLAsset)?.url
+		if currentAssetURL != url {
+			let player = AVPlayer(url: url)
+			nsView.player = player
+			context.coordinator.player = player
+			state.activeVideoPlayer = player
+			player.play()
+		} else if let player = context.coordinator.player {
+			state.activeVideoPlayer = player
+		}
 	}
 }
 

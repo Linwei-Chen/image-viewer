@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVKit
 
 enum ViewMode: Equatable {
     case folderPicker
@@ -71,7 +72,7 @@ final class AppState: ObservableObject {
             saveFolderSettings()
         }
     }
-    @Published var scanRecursively: Bool = false {
+    @Published var scanRecursively: Bool = true {
         didSet {
             guard !restoringSettings, currentFolder != nil else { return }
             saveFolderSettings()
@@ -105,6 +106,10 @@ final class AppState: ObservableObject {
     @Published var totalFileSize: Int64 = 0
     @Published var fullImageViewSize: CGSize = .zero    // set by FullImageView GeometryReader
     @Published var currentImagePixelSize: CGSize? = nil  // set by FullImageView task
+
+    /// The AVPlayer currently shown in the full-image view (video files only).
+    /// Weak: owned by VideoPlayerHost; Space toggles play/pause through this.
+    weak var activeVideoPlayer: AVPlayer?
     @Published var currentImageMetadata: [String: Any]? = nil  // set by FullImageView task
 
     // MARK: - Filters
@@ -352,6 +357,12 @@ final class AppState: ObservableObject {
                 thumbnailSize     = saved.thumbnailSize > 0 ? saved.thumbnailSize : 160
                 scanRecursively   = saved.scanRecursively
                 restoringSettings = false
+            } else {
+                // First visit to this folder: default to a recursive scan so nested
+                // images show up without hunting for the toggle.
+                restoringSettings = true
+                scanRecursively   = true
+                restoringSettings = false
             }
         }
         // If recursive scanning is enabled, re-scan now that settings are restored
@@ -553,6 +564,12 @@ final class AppState: ObservableObject {
         await applyCurrentSort(resetSelection: false)
         // Increment after imageURLs is updated — grid rebuilds with correct data in one pass.
         folderVersion += 1
+        // A rescan (e.g. toggling Include Subfolders from the picker screen) may have
+        // found images while the picker overlay was showing — reveal the gallery now.
+        if viewMode == .folderPicker, !imageURLs.isEmpty {
+            noImagesFound = false
+            withAnimation { viewMode = .gallery }
+        }
     }
 
     // MARK: - Favorites
@@ -888,6 +905,18 @@ final class AppState: ObservableObject {
             shouldFocusSearch = true
             return true
         }
+        if event.keyCode == 24 && cmd {      // Cmd+= — bigger thumbnails (matches slider 100...280)
+            thumbnailSize = min(280, thumbnailSize + 20)
+            return true
+        }
+        if event.keyCode == 27 && cmd {      // Cmd+- — smaller thumbnails
+            thumbnailSize = max(100, thumbnailSize - 20)
+            return true
+        }
+        if event.keyCode == 29 && cmd {      // Cmd+0 — reset thumbnail size
+            thumbnailSize = 160
+            return true
+        }
 
         guard !imageURLs.isEmpty else { return false }
         let opt = event.modifierFlags.contains(.option)
@@ -927,6 +956,7 @@ final class AppState: ObservableObject {
     @MainActor
     private func handleFullImageKey(_ event: NSEvent) -> Bool {
         let cmd = event.modifierFlags.contains(.command)
+        let opt = event.modifierFlags.contains(.option)
 
         switch event.keyCode {
         case 3:                 // f — toggle favorite
@@ -943,7 +973,11 @@ final class AppState: ObservableObject {
             showMetadataPanel.toggle()
             return true
 
-        case 49:                // Space — same as Enter (toggle full image / back to gallery)
+        case 49:                // Space — play/pause a video; otherwise toggle full image / back to gallery
+            if activeVideoPlayer != nil {
+                toggleActiveVideoPlayback()
+                return true
+            }
             handleTapInFullImage()
             return true
 
@@ -982,14 +1016,20 @@ final class AppState: ObservableObject {
             }
             return true
 
-        case 123:               // left arrow
-            if atFit { navigate(-1) }
-            else { withAnimation(.interactiveSpring()) { panOffset.width += 60 } }
+        case 123 where opt:     // Option+left — pan while zoomed
+            withAnimation(.interactiveSpring()) { panOffset.width += 60 }
             return true
 
-        case 124:               // right arrow
-            if atFit { navigate(+1) }
-            else { withAnimation(.interactiveSpring()) { panOffset.width -= 60 } }
+        case 124 where opt:     // Option+right — pan while zoomed
+            withAnimation(.interactiveSpring()) { panOffset.width -= 60 }
+            return true
+
+        case 123:               // left arrow — always previous image (pan via drag or Option+arrows)
+            navigate(-1)
+            return true
+
+        case 124:               // right arrow — always next image
+            navigate(+1)
             return true
 
         case 125:
@@ -1076,6 +1116,12 @@ final class AppState: ObservableObject {
         }
 
         selectedIndex = newIdx
+        // Navigation always shows the next image fitted to screen — without this,
+        // arrow-key paging while zoomed would keep the old zoom/pan on the new image.
+        if viewMode == .fullImage {
+            zoomScale = 1.0
+            panOffset = .zero
+        }
         // Manual navigation resets the slideshow countdown so the full interval
         // elapses from the newly shown image instead of firing on the old deadline.
         if slideshowActive { startSlideshowTask() }
@@ -1088,6 +1134,23 @@ final class AppState: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
             viewMode = .fullImage
+        }
+    }
+
+    /// Play/pause the inline video player; restarts from the top when at the end.
+    /// Shared by the Space key and single-click on the video.
+    func toggleActiveVideoPlayback() {
+        guard let player = activeVideoPlayer else { return }
+        if player.timeControlStatus == .playing {
+            player.pause()
+        } else {
+            // At the end of the clip play() is a no-op; restart from the top instead.
+            let end = player.currentItem?.duration ?? .zero
+            if end.seconds > 0,   // invalid time → NaN → false
+               player.currentTime().seconds >= end.seconds - 0.15 {
+                player.seek(to: .zero)
+            }
+            player.play()
         }
     }
 

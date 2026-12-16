@@ -205,6 +205,19 @@ struct GalleryView: View {
             Spacer()
 
             HStack(spacing: 6) {
+                // Open another folder
+                Button {
+                    state.requestOpenFolder()
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(8)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .help("Open Folder (⌘O)")
+
                 // Filter button (type, date range, favorites)
                 Button {
                     showFilterPopover = true

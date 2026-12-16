@@ -26,7 +26,7 @@ struct FolderPickerView: View {
 				Text("No images found in that folder")
 					.font(.title2)
 					.foregroundStyle(.secondary)
-				Text("Supported formats: JPG, PNG, GIF, HEIC, TIFF, BMP, WebP")
+				Text("Supported: JPG, PNG, GIF, HEIC, TIFF, BMP, WebP, RAW · Video: MP4, MOV, MKV, AVI, WebM…")
 					.font(.caption)
 					.foregroundStyle(.tertiary)
 			}
@@ -41,6 +41,27 @@ struct FolderPickerView: View {
 			}
 			.buttonStyle(.borderedProminent)
 			.controlSize(.large)
+
+			// Escape hatch: the gallery toolbar (and its gear) is unreachable while
+			// this screen is showing, so expose the recursion toggle here too.
+			// Flipping it triggers a rescan; the gallery opens automatically when
+			// images turn up.
+			if state.currentFolder != nil {
+				Toggle(isOn: Binding(
+					get: { state.scanRecursively },
+					set: { state.scanRecursively = $0 }
+				)) {
+					Text("Include Subfolders")
+						.foregroundStyle(.secondary)
+				}
+				.toggleStyle(.switch)
+				.fixedSize()
+
+				Text("Rescans “\(state.currentFolder?.lastPathComponent ?? "")” for images in all nested subfolders.")
+					.font(.caption)
+					.foregroundStyle(.tertiary)
+					.multilineTextAlignment(.center)
+			}
 		}
 	}
 
