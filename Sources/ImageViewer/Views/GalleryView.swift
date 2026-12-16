@@ -732,13 +732,13 @@ private struct FolderHopMenu: View {
 
     private func label(_ entry: AppState.FolderEntry) -> String {
         guard let root = state.currentFolder else { return entry.folder.lastPathComponent }
-        if entry.folder.path == root.path { return "(根目录)" }
+        if entry.folder.path == root.path { return "(root)" }
         let prefix = root.path + "/"
         guard entry.folder.path.hasPrefix(prefix) else {
             return entry.folder.lastPathComponent
         }
         let rel = String(entry.folder.path.dropFirst(prefix.count))
-        return rel.isEmpty ? "(根目录)" : rel
+        return rel.isEmpty ? "(root)" : rel
     }
 
     private var currentFolder: URL? {
