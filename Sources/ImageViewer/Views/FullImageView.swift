@@ -118,15 +118,15 @@ struct FullImageView: View {
 								.id(currentURL)
 								.frame(maxWidth: .infinity, maxHeight: .infinity)
 							// Click layer: single-click = play/pause, double-click = back to gallery.
-							// The bottom band stays click-through so the floating controls
-							// (scrubber, buttons) remain usable.
+							// The bottom band is click-through so the docked control bar
+							// (scrubber, buttons) stays fully usable.
 							VStack(spacing: 0) {
 								Color.clear
 									.contentShape(Rectangle())
 									.onTapGesture(count: 2) { state.returnToGallery() }
 									.onTapGesture(count: 1) { state.toggleActiveVideoPlayback() }
 								Color.clear
-									.frame(height: 96)
+									.frame(height: 64)
 									.allowsHitTesting(false)
 							}
 						}
@@ -549,7 +549,11 @@ struct VideoPlayerHost: NSViewRepresentable {
 		let player = AVPlayer(url: url)
 		let view = AVPlayerView()
 		view.player = player
-		view.controlsStyle = .floating
+		// Inline (docked, always visible) instead of floating: the floating bar
+		// hovers over the video at an unpredictable height, and the SwiftUI
+		// click layer above it blocked scrubber clicks/drags. The docked bar has
+		// a fixed height, so the click layer can exclude it reliably.
+		view.controlsStyle = .inline
 		view.videoGravity = .resizeAspect
 		view.autoresizingMask = [.width, .height]
 		context.coordinator.player = player
