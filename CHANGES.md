@@ -14,6 +14,21 @@ Feature additions made in this fork (2026-12):
 - New "Open Folder" toolbar button in the gallery (`⌘O`).
 - `⌘=` / `⌘-` / `⌘0` grow / shrink / reset gallery thumbnails.
 
+## Browsing speed & folder navigation
+- Mouse-wheel scrolling in the gallery is accelerated ×5 (precise
+  trackpad deltas pass through 1:1; hold `Option` for 1:1 wheel too).
+- `PageUp` / `PageDown` jump ~5 rows; `Home` / `End` go to the first / last item.
+- A quick All / Images / Videos segment filter sits next to the search field.
+- Recursive listings are grouped by folder: all media of one folder stays
+  together, folders ordered by name.
+- Small-image filter (on by default): images whose longest edge is below a
+  threshold (240 / 320 / 480 / 640 px, adjustable in the filter popover) are
+  hidden — useful for folders full of cached thumbnails. Videos are never
+  hidden; the choice is remembered per folder.
+- Folder hopper for deep recursive galleries: a toolbar menu lists every folder
+  present in the gallery with item counts, and `[` / `]` jump to the previous /
+  next folder block (so you can move across hundreds of subfolders quickly).
+
 ## Video support
 - Videos are scanned and shown alongside images
   (mp4, mov, m4v, avi, mkv, webm, mpg, mpeg, 3gp) with a play badge and

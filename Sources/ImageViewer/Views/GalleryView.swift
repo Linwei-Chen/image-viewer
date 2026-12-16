@@ -223,6 +223,12 @@ struct GalleryView: View {
             .padding(3)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
 
+            // Folder hopper: jump between the folders present in the gallery.
+            // Only meaningful when several folders are in play.
+            if state.folderEntries.count > 1 {
+                FolderHopMenu()
+            }
+
             Spacer()
 
             HStack(spacing: 6) {
@@ -719,11 +725,86 @@ private struct ViewPopover: View {
 
 // MARK: - Filter popover
 
+/// Toolbar menu listing every folder currently present in the gallery,
+/// so the user can hop between dozens/hundreds of subfolders instantly.
+private struct FolderHopMenu: View {
+    @EnvironmentObject var state: AppState
+
+    private func label(_ entry: AppState.FolderEntry) -> String {
+        guard let root = state.currentFolder else { return entry.folder.lastPathComponent }
+        if entry.folder.path == root.path { return "(根目录)" }
+        let prefix = root.path + "/"
+        guard entry.folder.path.hasPrefix(prefix) else {
+            return entry.folder.lastPathComponent
+        }
+        let rel = String(entry.folder.path.dropFirst(prefix.count))
+        return rel.isEmpty ? "(根目录)" : rel
+    }
+
+    private var currentFolder: URL? {
+        guard state.imageURLs.indices.contains(state.selectedIndex) else { return nil }
+        return state.imageURLs[state.selectedIndex].deletingLastPathComponent()
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(state.folderEntries) { entry in
+                Button {
+                    state.jumpToFolder(firstIndex: entry.firstIndex)
+                } label: {
+                    // A checkmark glyph in the text: Label(systemImage:) does not
+                    // render inside Menu items here.
+                    Text((entry.folder == currentFolder ? "✓ " : "")
+                         + label(entry) + "  ·  \(entry.count)")
+                }
+            }
+        } label: {
+            Image(systemName: "folder.circle")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(8)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Jump to folder ( [ / ] )")
+    }
+}
+
 private struct FilterPopover: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+
+            // Small images (on-disk thumbnails)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Small Images")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+
+                Toggle(isOn: $state.hideSmallImages) {
+                    Text("Hide thumbnails smaller than")
+                        .font(.system(size: 13))
+                }
+                Picker("", selection: $state.smallImageMaxEdge) {
+                    ForEach([240, 320, 480, 640], id: \.self) { px in
+                        Text("\(px) px").tag(px)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(!state.hideSmallImages)
+
+                Text("Small images are hidden once their size is known. Videos are never hidden.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            Divider()
 
             // Favorites
             VStack(alignment: .leading, spacing: 8) {

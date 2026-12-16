@@ -60,6 +60,8 @@ final class AppState: ObservableObject {
         var filterFileType: String?
         /// Optional so settings saved before this feature still decode.
         var mediaFilter: MediaFilter?
+        var hideSmallImages: Bool?
+        var smallImageMaxEdge: Int?
         var filterDateFrom: Date?
         var filterDateTo: Date?
         var showFavoritesOnly: Bool
@@ -147,6 +149,15 @@ final class AppState: ObservableObject {
     }
     @Published var mediaFilter: MediaFilter = .all {
         didSet { guard !restoringSettings, mediaFilter != oldValue else { return }; scheduleFilter() }
+    }
+    /// Hide image files whose longest edge is below `smallImageMaxEdge` px —
+    /// on-disk thumbnails / icons that clutter large recursive galleries.
+    /// Videos are never filtered. Enabled by default.
+    @Published var hideSmallImages: Bool = true {
+        didSet { guard !restoringSettings, hideSmallImages != oldValue else { return }; scheduleFilter() }
+    }
+    @Published var smallImageMaxEdge: Int = 320 {
+        didSet { guard !restoringSettings, smallImageMaxEdge != oldValue else { return }; scheduleFilter() }
     }
     @Published var filterDateFrom: Date? = nil {
         didSet { guard !restoringSettings else { return }; scheduleFilter() }
@@ -382,6 +393,8 @@ final class AppState: ObservableObject {
                 searchText        = saved.searchText
                 filterFileType    = saved.filterFileType
                 mediaFilter       = saved.mediaFilter ?? .all
+                hideSmallImages   = saved.hideSmallImages ?? true
+                smallImageMaxEdge = saved.smallImageMaxEdge ?? 320
                 filterDateFrom    = saved.filterDateFrom
                 filterDateTo      = saved.filterDateTo
                 showFavoritesOnly = saved.showFavoritesOnly
@@ -445,6 +458,9 @@ final class AppState: ObservableObject {
         let text      = searchText.lowercased()
         let ext       = filterFileType
         let media     = mediaFilter
+        let hideSmall = hideSmallImages
+        let smallLimit = CGFloat(smallImageMaxEdge)
+        let dims      = imageDimensions
         let from      = filterDateFrom
         let to        = filterDateTo
         let favs      = favoriteURLs
@@ -457,6 +473,17 @@ final class AppState: ObservableObject {
         case .all:    break
         case .images: filtered = filtered.filter { !FolderScanner.isVideo($0) }
         case .videos: filtered = filtered.filter { FolderScanner.isVideo($0) }
+        }
+
+        // Hide on-disk thumbnails (small images). Items whose dimensions have
+        // not been prefetched yet stay visible until known — never hide
+        // something we have not actually measured. Videos are exempt.
+        if hideSmall {
+            filtered = filtered.filter { url in
+                if FolderScanner.isVideo(url) { return true }
+                guard let d = dims[url] else { return true }
+                return max(d.width, d.height) >= smallLimit
+            }
         }
 
         let lowerNames: [URL: String] = text.isEmpty ? [:] :
@@ -550,6 +577,8 @@ final class AppState: ObservableObject {
             searchText:        searchText,
             filterFileType:    filterFileType,
             mediaFilter:       mediaFilter,
+            hideSmallImages:   hideSmallImages,
+            smallImageMaxEdge: smallImageMaxEdge,
             filterDateFrom:    filterDateFrom,
             filterDateTo:      filterDateTo,
             showFavoritesOnly: showFavoritesOnly,
@@ -1018,6 +1047,12 @@ final class AppState: ObservableObject {
         case 119:   // End — last item
             navigate(imageURLs.count - 1 - selectedIndex, keyboard: true)
             return true
+        case 33:    // [ — previous folder (or start of the current one)
+            jumpFolderBoundary(-1)
+            return true
+        case 30:    // ] — next folder
+            jumpFolderBoundary(+1)
+            return true
         case 36, 49:        // Enter or Space — open image
             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
                 viewMode = .fullImage
@@ -1223,6 +1258,53 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - Folder hopping (recursive galleries)
+
+    /// Contiguous folder blocks in the currently displayed (sorted+filtered)
+    /// list — the basis for the folder menu and [ / ] jumping.
+    struct FolderEntry: Identifiable {
+        let id: Int          // firstIndex
+        let folder: URL
+        let firstIndex: Int
+        var count: Int
+    }
+
+    var folderEntries: [FolderEntry] {
+        var out: [FolderEntry] = []
+        var current: URL?
+        for (i, url) in imageURLs.enumerated() {
+            let f = url.deletingLastPathComponent()
+            if f != current {
+                out.append(FolderEntry(id: i, folder: f, firstIndex: i, count: 1))
+                current = f
+            } else {
+                out[out.count - 1].count += 1
+            }
+        }
+        return out
+    }
+
+    /// Jump selection to the first item of folder `index` (scroll follows).
+    func jumpToFolder(firstIndex: Int) {
+        navigate(firstIndex - selectedIndex, keyboard: true)
+    }
+
+    /// `]` → first item of the next folder; `[` → start of the current folder,
+    /// or the previous folder when already sitting on its first item.
+    func jumpFolderBoundary(_ direction: Int) {
+        let entries = folderEntries
+        guard !entries.isEmpty else { return }
+        if direction > 0 {
+            if let e = entries.first(where: { $0.firstIndex > selectedIndex }) {
+                jumpToFolder(firstIndex: e.firstIndex)
+            }
+        } else {
+            let target = entries.last(where: { $0.firstIndex < selectedIndex })
+                ?? entries.first
+            if let e = target { jumpToFolder(firstIndex: e.firstIndex) }
+        }
+    }
+
     /// Play/pause the inline video player; restarts from the top when at the end.
     /// Shared by the Space key and single-click on the video.
     func toggleActiveVideoPlayback() {
@@ -1300,6 +1382,14 @@ final class AppState: ObservableObject {
                     return result
                 }.value
                 self?.imageDimensions.merge(dims) { _, new in new }
+                // Re-run the small-image filter only when this batch actually
+                // contains items it would hide (avoids a full re-filter per batch).
+                if let self, self.hideSmallImages {
+                    let limit = CGFloat(self.smallImageMaxEdge)
+                    if dims.values.contains(where: { max($0.width, $0.height) < limit }) {
+                        self.scheduleFilter()
+                    }
+                }
             }
         }
     }
