@@ -602,18 +602,39 @@ struct VideoPlayerHost: NSViewRepresentable {
 
 	func makeCoordinator() -> Coordinator { Coordinator() }
 
+	/// Aspect-fit leaves letterbox bars when the clip's aspect differs from the
+	/// view's. When that mismatch is small (bars ≤ 5% of the frame) the bar is
+	/// a thin black line — reads as a rendering glitch. Fill the view instead
+	/// (cropping only the outer few pixels); keep the standard letterbox for
+	/// real mismatches (e.g. 16:9 in a 3:2 window).
+	static func applyGravity(to view: AVPlayerView, item: AVPlayerItem?) {
+		guard let size = item?.presentationSize, size.width > 0, size.height > 0,
+		      view.bounds.width > 0, view.bounds.height > 0 else { return }
+		let videoAspect = size.width / size.height
+		let viewAspect = view.bounds.width / view.bounds.height
+		let barFraction: CGFloat = videoAspect > viewAspect
+			? (1 - viewAspect / videoAspect) / 2      // top/bottom bars
+			: (1 - videoAspect / viewAspect) / 2      // left/right bars
+		let gravity: AVLayerVideoGravity = barFraction <= 0.05 ? .resizeAspectFill : .resizeAspect
+		if view.videoGravity != gravity { view.videoGravity = gravity }
+	}
+
 	/// KVO on the player item: tell the hosting view when it can swap the
-	/// poster for the live player without flashing black.
-	private func observeReadiness(_ player: AVPlayer, coordinator: Coordinator) {
+	/// poster for the live player without flashing black, and re-check the
+	/// video gravity once the presentation size is known.
+	private func observeReadiness(_ player: AVPlayer, view: AVPlayerView, coordinator: Coordinator) {
 		coordinator.statusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) { item, _ in
 			guard item.status == .readyToPlay else { return }
-			DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [onReady] in onReady() }
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak view, onReady] in
+				if let view { VideoPlayerHost.applyGravity(to: view, item: item) }
+				onReady()
+			}
 		}
 	}
 
 	func makeNSView(context: Context) -> AVPlayerView {
 		let player = AVPlayer(url: url)
-		let view = AVPlayerView()
+		let view = AutoGravityPlayerView()
 		view.player = player
 		// Inline (docked, always visible) instead of floating: the floating bar
 		// hovers over the video at an unpredictable height, and the SwiftUI
@@ -623,7 +644,7 @@ struct VideoPlayerHost: NSViewRepresentable {
 		view.videoGravity = .resizeAspect
 		view.autoresizingMask = [.width, .height]
 		context.coordinator.player = player
-		observeReadiness(player, coordinator: context.coordinator)
+		observeReadiness(player, view: view, coordinator: context.coordinator)
 		state.activeVideoPlayer = player
 		player.play()
 		return view
@@ -635,12 +656,24 @@ struct VideoPlayerHost: NSViewRepresentable {
 			let player = AVPlayer(url: url)
 			nsView.player = player
 			context.coordinator.player = player
-			observeReadiness(player, coordinator: context.coordinator)
+			observeReadiness(player, view: nsView, coordinator: context.coordinator)
 			state.activeVideoPlayer = player
 			player.play()
 		} else if let player = context.coordinator.player {
 			state.activeVideoPlayer = player
 		}
+		// Re-check gravity whenever SwiftUI re-renders this view. Window resizes
+		// update state.fullImageViewSize, which re-evaluates the host body.
+		VideoPlayerHost.applyGravity(to: nsView, item: nsView.player?.currentItem)
+	}
+}
+
+/// AVPlayerView that re-evaluates its gravity on every layout pass, so a
+/// window resize can flip between fill (tiny mismatch) and letterbox.
+final class AutoGravityPlayerView: AVPlayerView {
+	override func layout() {
+		super.layout()
+		VideoPlayerHost.applyGravity(to: self, item: player?.currentItem)
 	}
 }
 
