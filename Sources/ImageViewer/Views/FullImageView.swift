@@ -16,6 +16,13 @@ struct FullImageView: View {
 	@State private var imageInfo: ImageInfo? = nil
 	/// nil = unknown/not checked; false = AVFoundation cannot decode (fallback UI).
 	@State private var videoPlayable: Bool? = nil
+	/// During the entrance zoom, scale a lightweight poster image only; the
+	/// AVPlayerView is mounted after the zoom transition settles. Mounting the
+	/// player (video layer + inline controls) inside the animating spring is
+	/// what made opening a video feel janky.
+	@State private var videoMountReady: Bool = false
+	@State private var videoPoster: NSImage? = nil
+	@State private var videoPlayerReady: Bool = false
 
 	// Ken Burns local state — keeps animation separate from state.zoomScale/panOffset
 	// so that flipping kenBurnsActive to false instantly snaps the displayed zoom to fit.
@@ -112,9 +119,19 @@ struct FullImageView: View {
 						.contentShape(Rectangle())
 						// Videos close on double-click too (single-click has no other meaning here).
 						.onTapGesture(count: 2) { state.returnToGallery() }
+					} else if !videoMountReady {
+						// Entrance zoom: a plain image scales smoothly; the heavy
+						// player view is mounted once the transition has finished.
+						if let poster = videoPoster {
+							Image(nsImage: poster)
+								.resizable()
+								.aspectRatio(contentMode: .fit)
+								.frame(maxWidth: .infinity, maxHeight: .infinity)
+								.allowsHitTesting(false)
+						}
 					} else {
 						ZStack {
-							VideoPlayerHost(url: currentURL)
+							VideoPlayerHost(url: currentURL, onReady: { videoPlayerReady = true })
 								.id(currentURL)
 								.frame(maxWidth: .infinity, maxHeight: .infinity)
 							// Click layer: single-click = play/pause, double-click = back to gallery.
@@ -129,7 +146,18 @@ struct FullImageView: View {
 									.frame(height: 64)
 									.allowsHitTesting(false)
 							}
+							// Keep the poster on top until the player has its first
+							// frame ready, so the hand-off does not flash black.
+							if !videoPlayerReady, let poster = videoPoster {
+								Image(nsImage: poster)
+									.resizable()
+									.aspectRatio(contentMode: .fit)
+									.frame(maxWidth: .infinity, maxHeight: .infinity)
+									.allowsHitTesting(false)
+									.transition(.opacity)
+							}
 						}
+						.animation(.easeOut(duration: 0.15), value: videoPlayerReady)
 					}
 				}
 			// --- Incoming / current image ---
@@ -429,13 +457,27 @@ struct FullImageView: View {
 
 			// Videos: the inline player owns rendering; only load lightweight file info.
 			if FolderScanner.isVideo(currentURL) {
+				let requestedURL = currentURL
 				fullImage  = nil
 				isLoading  = false
 				videoPlayable = nil
+				videoPlayerReady = false
+				videoPoster = nil
 				state.zoomScale = 1.0
 				state.panOffset = .zero
 				state.currentImageMetadata  = nil
-				let playable = await ImageLoader.isPlayableVideo(currentURL)
+				// Poster for the entrance zoom: the gallery's cached thumbnail
+				// shows instantly; a sharper frame is fetched behind it.
+				let thumbSize: CGFloat = state.masonryLayout ? 800 : state.thumbnailSize * 2
+				videoPoster = await ImageLoader.thumbnail(for: requestedURL, size: thumbSize)
+				guard !Task.isCancelled else { return }
+				Task { @MainActor in
+					guard let sharp = await ImageLoader.thumbnail(for: requestedURL, size: 1200) else { return }
+					guard state.imageURLs.indices.contains(state.selectedIndex),
+					      state.imageURLs[state.selectedIndex] == requestedURL else { return }
+					videoPoster = sharp
+				}
+				let playable = await ImageLoader.isPlayableVideo(requestedURL)
 				guard !Task.isCancelled, FolderScanner.isVideo(currentURL),
 				      state.imageURLs.indices.contains(state.selectedIndex),
 				      state.imageURLs[state.selectedIndex] == currentURL else { return }
@@ -516,6 +558,18 @@ struct FullImageView: View {
 				}
 			}
 		}
+		.onAppear {
+			// Entry uses a spring zoom transition (response 0.4s). Mount the
+			// AVPlayerView only after it has settled so the animation stays smooth.
+			if isVideo {
+				Task { @MainActor in
+					try? await Task.sleep(for: .milliseconds(480))
+					videoMountReady = true
+				}
+			} else {
+				videoMountReady = true
+			}
+		}
 	}
 
 	/// Instantly cancels Ken Burns animation and snaps to fit.
@@ -537,13 +591,25 @@ struct FullImageView: View {
 /// deallocated (and stops) when the view is replaced or the gallery is reopened.
 struct VideoPlayerHost: NSViewRepresentable {
 	let url: URL
+	/// Called once the item is ready and the first frame has had time to draw.
+	var onReady: () -> Void = {}
 	@EnvironmentObject var state: AppState
 
 	final class Coordinator {
 		var player: AVPlayer?
+		var statusObservation: NSKeyValueObservation?
 	}
 
 	func makeCoordinator() -> Coordinator { Coordinator() }
+
+	/// KVO on the player item: tell the hosting view when it can swap the
+	/// poster for the live player without flashing black.
+	private func observeReadiness(_ player: AVPlayer, coordinator: Coordinator) {
+		coordinator.statusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) { item, _ in
+			guard item.status == .readyToPlay else { return }
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [onReady] in onReady() }
+		}
+	}
 
 	func makeNSView(context: Context) -> AVPlayerView {
 		let player = AVPlayer(url: url)
@@ -557,6 +623,7 @@ struct VideoPlayerHost: NSViewRepresentable {
 		view.videoGravity = .resizeAspect
 		view.autoresizingMask = [.width, .height]
 		context.coordinator.player = player
+		observeReadiness(player, coordinator: context.coordinator)
 		state.activeVideoPlayer = player
 		player.play()
 		return view
@@ -568,6 +635,7 @@ struct VideoPlayerHost: NSViewRepresentable {
 			let player = AVPlayer(url: url)
 			nsView.player = player
 			context.coordinator.player = player
+			observeReadiness(player, coordinator: context.coordinator)
 			state.activeVideoPlayer = player
 			player.play()
 		} else if let player = context.coordinator.player {

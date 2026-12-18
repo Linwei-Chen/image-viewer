@@ -38,6 +38,10 @@ Feature additions made in this fork (2026-12):
     restarts from the beginning.
   - **Double-click**: back to the gallery.
   - Images keep the original semantics: single-click closes the full view.
+- **Smooth video opening**: the entrance zoom scales a lightweight poster
+  frame instead of the player view, and the `AVPlayerView` is mounted only
+  after the zoom transition has settled (the poster stays until the first
+  video frame is ready, so there is no black flash either).
 - Containers macOS cannot decode (some MKV/AVI/WebM) are handed to the
   system default video player automatically, instead of showing a black view.
 - Optional ffmpeg/ffprobe fallback (fixed allowlist paths
