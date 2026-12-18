@@ -42,6 +42,10 @@ Feature additions made in this fork (2026-12):
   frame instead of the player view, and the `AVPlayerView` is mounted only
   after the zoom transition has settled (the poster stays until the first
   video frame is ready, so there is no black flash either).
+- **No stray black line**: when a clip's aspect ratio is only slightly off
+  from the window's (letterbox bars ≤ 5% of the frame), the video fills the
+  view instead of leaving a thin black bar (cropping only the outer few
+  pixels). Larger aspect mismatches keep the standard letterbox.
 - Containers macOS cannot decode (some MKV/AVI/WebM) are handed to the
   system default video player automatically, instead of showing a black view.
 - Optional ffmpeg/ffprobe fallback (fixed allowlist paths
