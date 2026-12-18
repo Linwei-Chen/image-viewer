@@ -28,6 +28,10 @@ Feature additions made in this fork (2026-12):
 - Folder hopper for deep recursive galleries: a toolbar menu lists every folder
   present in the gallery with item counts, and `[` / `]` jump to the previous /
   next folder block (so you can move across hundreds of subfolders quickly).
+- Fixed a 1 px hairline (sometimes white, sometimes black) across the top of
+  full-screen image / video views: the gallery top bar was laid out with
+  `.safeAreaInset`, which left a seam in the window layer tree; it is now a
+  plain overlay with a top content margin.
 
 ## Video support
 - Videos are scanned and shown alongside images

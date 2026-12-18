@@ -60,7 +60,11 @@ struct GalleryView: View {
                             )
                         }
                     }
-                    .safeAreaInset(edge: .top, spacing: 0) { toolbarOverlay }
+                    // Top bar as a plain overlay + content margin, not .safeAreaInset:
+                    // a safeAreaInset here leaves a 1px seam in the window's layer tree
+                    // that shows through full-screen image/video views as a hairline.
+                    .contentMargins(.top, 43, for: .scrollContent)
+                    .overlay(alignment: .top) { toolbarOverlay }
                     .background(Color.black)
                     .onChange(of: state.selectedIndex) { _, newIdx in
                         guard state.keyboardNavigated,
