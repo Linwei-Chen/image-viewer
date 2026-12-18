@@ -41,12 +41,15 @@ struct MetadataPanelView: View {
 		.frame(minWidth: 520, idealWidth: 600, minHeight: 480, idealHeight: 720)
 		.background(Color(nsColor: .windowBackgroundColor))
 		.preferredColorScheme(.dark)
-		.task {
+		.task(id: imageURL) {
+			parsedWorkflow = nil
+			workflowLoading = true
 			let meta = metadata
 			let url = imageURL
 			let wf = await Task.detached(priority: .userInitiated) {
 				MetadataPanelView.findWorkflow(metadata: meta, imageURL: url)
 			}.value
+			guard !Task.isCancelled else { return }
 			parsedWorkflow = wf
 			workflowLoading = false
 		}

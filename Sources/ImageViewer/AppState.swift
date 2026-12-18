@@ -209,6 +209,8 @@ final class AppState: ObservableObject {
     private var sortedURLs: [URL] = [] {
         didSet { _availableFileTypes = nil }   // invalidate cache on sort
     }
+    private var sortGeneration: Int = 0
+    private var sizeGeneration: Int = 0
     private var modDateCache: [URL: Date] = [:]
     private var fileSizeCache: [URL: Int] = [:]
     private var _availableFileTypes: [String]? = nil
@@ -427,6 +429,8 @@ final class AppState: ObservableObject {
 
     @MainActor
     private func applyCurrentSort(resetSelection: Bool = false) async {
+        sortGeneration += 1
+        let generation = sortGeneration
         guard !unsortedURLs.isEmpty else {
             sortedURLs = []
             modDateCache = [:]
@@ -441,6 +445,8 @@ final class AppState: ObservableObject {
         let (sorted, dateCache, sizeCache) = await Task.detached(priority: .userInitiated) {
             Self.sortAndCache(urls, by: option)
         }.value
+        // A newer sort/refresh superseded this one while it was running.
+        guard generation == sortGeneration else { return }
 
         sortedURLs    = sorted
         modDateCache  = dateCache
@@ -528,6 +534,8 @@ final class AppState: ObservableObject {
         let sizeCache = fileSizeCache
         guard urls != lastSizedURLs else { return }
         lastSizedURLs = urls
+        sizeGeneration += 1
+        let generation = sizeGeneration
         Task.detached(priority: .utility) {
             let size = urls.reduce(into: Int64(0)) { total, url in
                 if let cached = sizeCache[url] {
@@ -537,7 +545,10 @@ final class AppState: ObservableObject {
                     total += Int64(v?.fileSize ?? 0)
                 }
             }
-            await MainActor.run { self.totalFileSize = size }
+            await MainActor.run {
+                guard generation == self.sizeGeneration else { return }
+                self.totalFileSize = size
+            }
         }
     }
 
@@ -737,7 +748,9 @@ final class AppState: ObservableObject {
 
         for url in toMove {
             let dest = destination.appendingPathComponent(url.lastPathComponent)
-            try? FileManager.default.moveItem(at: url, to: dest)
+            // Skip failures (e.g. choosing the same folder or a name clash)
+            // instead of pretending the file moved.
+            do { try FileManager.default.moveItem(at: url, to: dest) } catch { continue }
             unsortedURLs.removeAll { $0 == url }
             sortedURLs.removeAll   { $0 == url }
             imageURLs.removeAll    { $0 == url }
@@ -754,7 +767,13 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.suppressFolderRefresh = false
         }
-        try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        } catch {
+            // Already gone → still drop it from the list; a real failure
+            // (e.g. permissions) keeps the item visible so the UI stays truthful.
+            if FileManager.default.fileExists(atPath: url.path) { return }
+        }
         if playSound { NSSound(contentsOfFile: "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/dock/drag to trash.aif", byReference: true)?.play() }
         unsortedURLs.removeAll { $0 == url }
         sortedURLs.removeAll   { $0 == url }
@@ -1059,8 +1078,8 @@ final class AppState: ObservableObject {
             }
             return true
         case 51 where cmd:  // Cmd+Delete — trash selected/focused image
-            let url = imageURLs[selectedIndex]
-            deleteImage(at: url)
+            guard imageURLs.indices.contains(selectedIndex) else { return false }
+            deleteImage(at: imageURLs[selectedIndex])
             return true
         case 53:   // Escape — clear multi-select
             if !selectedURLs.isEmpty { selectedURLs.removeAll(); return true }
@@ -1162,9 +1181,9 @@ final class AppState: ObservableObject {
             return true
 
         case 51 where cmd:  // Cmd+Delete — trash current image
-            let url = imageURLs[selectedIndex]
-            deleteImage(at: url)
-            if imageURLs.isEmpty { viewMode = .gallery }
+            guard imageURLs.indices.contains(selectedIndex) else { return false }
+            deleteImage(at: imageURLs[selectedIndex])
+            if imageURLs.isEmpty { returnToGallery() }
             return true
 
         case 53:            // Escape — dismiss metadata panel first; second press returns to gallery
@@ -1410,12 +1429,12 @@ final class AppState: ObservableObject {
         var dateCache: [URL: Date] = [:]
         var sizeCache: [URL: Int]  = [:]
 
-        if option == .newestFirst || option == .oldestFirst {
-            for url in urls {
-                if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
-                   let date = vals.contentModificationDate {
-                    dateCache[url] = date
-                }
+        // Always populate modification dates: the date-range filter relies on
+        // this cache regardless of which sort order is active.
+        for url in urls {
+            if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+               let date = vals.contentModificationDate {
+                dateCache[url] = date
             }
         }
 

@@ -284,7 +284,7 @@ struct FullImageView: View {
 					Button {
 						let url = currentURL
 						state.deleteImage(at: url)
-						if state.imageURLs.isEmpty { state.viewMode = .gallery }
+						if state.imageURLs.isEmpty { state.returnToGallery() }
 					} label: {
 						Image(systemName: "trash")
 							.font(.system(size: 18, weight: .medium))
@@ -404,7 +404,7 @@ struct FullImageView: View {
 			Button(role: .destructive) {
 				let url = currentURL
 				state.deleteImage(at: url)
-				if state.imageURLs.isEmpty { state.viewMode = .gallery }
+				if state.imageURLs.isEmpty { state.returnToGallery() }
 			} label: {
 				Label("Move to Trash", systemImage: "trash")
 			}
@@ -431,6 +431,8 @@ struct FullImageView: View {
 			// Consume the transition flag — was this an auto-advance or manual navigation?
 			let isCrossfade = state.isSlideshowTransition
 			state.isSlideshowTransition = false
+			let requestedURL = currentURL
+			state.activeVideoPlayer = nil
 
 			if isCrossfade, let current = fullImage {
 				// Freeze the outgoing image at its current effective zoom/offset
@@ -456,8 +458,7 @@ struct FullImageView: View {
 			kbPan  = .zero
 
 			// Videos: the inline player owns rendering; only load lightweight file info.
-			if FolderScanner.isVideo(currentURL) {
-				let requestedURL = currentURL
+			if FolderScanner.isVideo(requestedURL) {
 				fullImage  = nil
 				isLoading  = false
 				videoPlayable = nil
@@ -478,24 +479,32 @@ struct FullImageView: View {
 					videoPoster = sharp
 				}
 				let playable = await ImageLoader.isPlayableVideo(requestedURL)
-				guard !Task.isCancelled, FolderScanner.isVideo(currentURL),
+				guard !Task.isCancelled, FolderScanner.isVideo(requestedURL),
 				      state.imageURLs.indices.contains(state.selectedIndex),
-				      state.imageURLs[state.selectedIndex] == currentURL else { return }
+				      state.imageURLs[state.selectedIndex] == requestedURL else { return }
 				videoPlayable = playable
 				// Undecodable videos are handed to the default video player automatically.
-				if !playable { NSWorkspace.shared.open(currentURL) }
-				state.currentImagePixelSize = await ImageLoader.pixelSize(for: currentURL)
-				imageInfo = await ImageInfo.load(for: currentURL)
+				if !playable { NSWorkspace.shared.open(requestedURL) }
+				let pixelSize = await ImageLoader.pixelSize(for: requestedURL)
+				let info = await ImageInfo.load(for: requestedURL)
+				guard !Task.isCancelled, currentURL == requestedURL else { return }
+				state.currentImagePixelSize = pixelSize
+				imageInfo = info
 				return
 			}
 			videoPlayable = nil
 
 			// Load image, info, pixel size and full metadata concurrently
-			async let img       = ImageLoader.fullImage(for: currentURL)
-			async let info      = ImageInfo.load(for: currentURL)
-			async let pixelSize = ImageLoader.pixelSize(for: currentURL)
-			async let meta      = ImageLoader.rawMetadata(for: currentURL)
+			async let img       = ImageLoader.fullImage(for: requestedURL)
+			async let info      = ImageInfo.load(for: requestedURL)
+			async let pixelSize = ImageLoader.pixelSize(for: requestedURL)
+			async let meta      = ImageLoader.rawMetadata(for: requestedURL)
 			let (loadedImg, loadedInfo, loadedPixelSize, loadedMeta) = await (img, info, pixelSize, meta)
+
+			// A newer navigation may have started while this load was in flight.
+			guard !Task.isCancelled, currentURL == requestedURL,
+			      state.imageURLs.indices.contains(state.selectedIndex),
+			      state.imageURLs[state.selectedIndex] == requestedURL else { return }
 
 			imageInfo   = loadedInfo
 			state.currentImageMetadata  = loadedMeta
@@ -625,8 +634,10 @@ struct VideoPlayerHost: NSViewRepresentable {
 	private func observeReadiness(_ player: AVPlayer, view: AVPlayerView, coordinator: Coordinator) {
 		coordinator.statusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) { item, _ in
 			guard item.status == .readyToPlay else { return }
-			DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak view, onReady] in
-				if let view { VideoPlayerHost.applyGravity(to: view, item: item) }
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak view] in
+				// Ignore a stale callback if the view switched to another video.
+				guard let view, view.player?.currentItem === item else { return }
+				VideoPlayerHost.applyGravity(to: view, item: item)
 				onReady()
 			}
 		}
@@ -653,6 +664,8 @@ struct VideoPlayerHost: NSViewRepresentable {
 	func updateNSView(_ nsView: AVPlayerView, context: Context) {
 		let currentAssetURL = (context.coordinator.player?.currentItem?.asset as? AVURLAsset)?.url
 		if currentAssetURL != url {
+			context.coordinator.player?.pause()
+			context.coordinator.statusObservation?.invalidate()
 			let player = AVPlayer(url: url)
 			nsView.player = player
 			context.coordinator.player = player
@@ -665,6 +678,13 @@ struct VideoPlayerHost: NSViewRepresentable {
 		// Re-check gravity whenever SwiftUI re-renders this view. Window resizes
 		// update state.fullImageViewSize, which re-evaluates the host body.
 		VideoPlayerHost.applyGravity(to: nsView, item: nsView.player?.currentItem)
+	}
+
+	static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Coordinator) {
+		coordinator.player?.pause()
+		coordinator.statusObservation?.invalidate()
+		coordinator.statusObservation = nil
+		nsView.player = nil
 	}
 }
 

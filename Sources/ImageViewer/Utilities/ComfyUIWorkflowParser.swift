@@ -637,13 +637,17 @@ enum ComfyUIWorkflowParser {
 	/// Reads workflow JSON directly from raw file bytes, bypassing the system
 	/// XMP/IPTC parser that truncates strings at unescaped `&` characters.
 	static func extractWorkflowJSON(from url: URL) -> String? {
-		guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
 		let ext = url.pathExtension.lowercased()
 		let xmp: String?
 		switch ext {
-		case "webp":         xmp = extractWebPXMP(from: data)
-		case "jpg", "jpeg":  xmp = extractJPEGXMP(from: data)
-		default:             xmp = nil
+		case "webp":
+			guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+			xmp = extractWebPXMP(from: data)
+		case "jpg", "jpeg":
+			guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+			xmp = extractJPEGXMP(from: data)
+		default:
+			return nil   // don't map huge RAW/TIFF/other files just to check
 		}
 		guard let xmpString = xmp else { return nil }
 		return extractJSONFromXMP(xmpString)

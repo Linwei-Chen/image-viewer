@@ -57,6 +57,21 @@ Feature additions made in this fork (2026-12):
   frames and reads dimensions for files AVFoundation refuses to open.
   The app works without ffmpeg installed; it just skips those extras.
 
+## Review fixes
+- Date-range filters now work in every sort order (modification dates are
+  always cached instead of only when sorting by date).
+- Dropping a folder onto the window goes through the same Touch ID lock check
+  as opening it from the picker or recent-folder menu.
+- A failed Move to Folder / Move to Trash no longer removes the item from the
+  grid; only files actually moved or trashed disappear.
+- Rapid paging no longer lets a slow earlier image/video load overwrite the
+  current one, stale player-ready callbacks are ignored, and the player is
+  paused/released when leaving a video.
+- Deleting the last item while in full view exits cleanly (slideshow / zoom
+  state is reset) instead of leaving full-view state behind.
+- Metadata parsing no longer maps whole RAW/TIFF files just to look for a
+  ComfyUI workflow, and refreshes when the shown image changes.
+
 ## Privacy / safety notes
 - No network access is introduced. The only external process ever executed is
   the optional ffmpeg/ffprobe allowlist above, used solely to decode a

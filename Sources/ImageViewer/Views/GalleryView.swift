@@ -151,9 +151,31 @@ struct GalleryView: View {
         .overlay(
             FolderDropReceiver(isTargeted: $isDragTargeted) { url in
                 Task { @MainActor in
+                    state.authFailed = false
+                    state.pendingAuthFolder = nil
+                    // Dropping a folder must go through the same lock check as
+                    // opening it from the picker / recent list.
+                    if FolderLockManager.shared.isLocked(url) {
+                        let authorized = await FolderLockManager.shared.authenticate(
+                            for: url,
+                            reason: "Authenticate to open \"\(url.lastPathComponent)\""
+                        )
+                        guard authorized else {
+                            state.authFailed = true
+                            state.pendingAuthFolder = url
+                            withAnimation { state.viewMode = .folderPicker }
+                            return
+                        }
+                    }
                     let images = await FolderScanner.scan(directory: url)
+                    state.zoomScale = 1.0
+                    state.panOffset = .zero
+                    state.folderVersion += 1
                     await state.loadImages(images, from: url)
-                    state.viewMode = .gallery
+                    state.noImagesFound = state.imageURLs.isEmpty
+                    withAnimation {
+                        state.viewMode = state.imageURLs.isEmpty ? .folderPicker : .gallery
+                    }
                 }
             }
         )
