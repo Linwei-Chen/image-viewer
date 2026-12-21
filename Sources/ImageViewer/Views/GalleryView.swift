@@ -83,13 +83,13 @@ struct GalleryView: View {
                                 let url = state.imageURLs[newIdx]
                                 preScrollTask = Task { @MainActor in
                                     try? await Task.sleep(for: .milliseconds(300))
-                                    guard !Task.isCancelled else { return }
+                                    guard !Task.isCancelled, state.viewMode == .fullImage else { return }
                                     proxy.scrollTo(url, anchor: .center)
                                 }
                             } else {
                                 preScrollTask = Task { @MainActor in
                                     try? await Task.sleep(for: .milliseconds(300))
-                                    guard !Task.isCancelled else { return }
+                                    guard !Task.isCancelled, state.viewMode == .fullImage else { return }
                                     pendingCenterScroll = true
                                 }
                             }
@@ -97,6 +97,10 @@ struct GalleryView: View {
                     }
                     .onChange(of: state.needsScrollToSelected) { _, needs in
                         guard needs, state.imageURLs.indices.contains(state.selectedIndex) else { return }
+                        // A late full-view pre-scroll must not fire after we are back
+                        // in the gallery and the user has started scrolling.
+                        preScrollTask?.cancel()
+                        preScrollTask = nil
                         state.needsScrollToSelected = false
                         if state.masonryLayout {
                             // Fire immediately while FullImageView is still covering the gallery.
@@ -602,7 +606,12 @@ private struct GalleryScrollController: NSViewRepresentable {
 		context.coordinator.lastScrolledIndex = selectedIndex
 
 		let doCenter = centerScroll
-		if doCenter { onCenterHandled() }
+		if doCenter {
+			// Never mutate SwiftUI state synchronously inside updateNSView: SwiftUI
+			// can drop that change, leaving centerScroll stuck true and snapping the
+			// grid back to the selected cell on every later scroll/layout pass.
+			DispatchQueue.main.async { onCenterHandled() }
+		}
 
 		DispatchQueue.main.async {
 			guard let sv = nsView.enclosingScrollView else { return }

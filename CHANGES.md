@@ -28,12 +28,21 @@ Feature additions made in this fork (2026-12):
 - Folder hopper for deep recursive galleries: a toolbar menu lists every folder
   present in the gallery with item counts, and `[` / `]` jump to the previous /
   next folder block (so you can move across hundreds of subfolders quickly).
+- Hidden folders and files (dot-folders and hidden-flag items) are included in
+  scans, so libraries stored in e.g. `.hidden` show up automatically.
+- Mouse-wheel acceleration scrolls the gallery's scroll view directly instead
+  of synthesising global wheel events, and deferred scroll-to-selected work
+  can no longer snap the grid back after you start scrolling.
 - Fixed a 1 px hairline (sometimes white, sometimes black) across the top of
   full-screen image / video views: the gallery top bar was laid out with
   `.safeAreaInset`, which left a seam in the window layer tree; it is now a
   plain overlay with a top content margin.
 
 ## Video support
+- HEVC files tagged `hev1` (most 8K downloads) now play inline and produce
+  poster thumbnails. AVFoundation refuses `hev1`; the app serves the file
+  through a resource loader that rewrites the sample-entry fourcc to `hvc1`
+  on the fly — no copy and no modification of the original file.
 - Videos are scanned and shown alongside images
   (mp4, mov, m4v, avi, mkv, webm, mpg, mpeg, 3gp) with a play badge and
   poster-frame thumbnails.

@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreGraphics
 import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Thumbnail cache
 
@@ -90,6 +91,179 @@ private final class MetadataCache: @unchecked Sendable {
 	func removeAll() { cache.removeAllObjects() }
 }
 
+// MARK: - HEVC `hev1` compatibility
+
+/// AVFoundation refuses MP4/MOV files whose HEVC sample entry is tagged `hev1`
+/// (many 8K HEVC downloads): it reports `isPlayable == false` and a zero
+/// presentation size even though the same bitstream plays as `hvc1`. This
+/// resource-loader delegate serves the file bytes with just those fourcc
+/// bytes rewritten on the fly — no copy, no modification of the original.
+final class VideoTagPatchLoader: NSObject, AVAssetResourceLoaderDelegate {
+	static let hvc1 = Data("hvc1".utf8)
+	static let hev1 = Data("hev1".utf8)
+	static let stsd = Data("stsd".utf8)
+
+	let fileURL: URL
+	let fileSize: Int64
+	let patchOffsets: [Int64]
+
+	init?(fileURL: URL, patchOffsets: [Int64]) {
+		guard let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+		      size > 0 else { return nil }
+		self.fileURL = fileURL
+		self.fileSize = Int64(size)
+		self.patchOffsets = patchOffsets
+	}
+
+	/// Byte offsets of `hev1` sample-entry fourccs inside the `moov` box's
+	/// `stsd` boxes. Empty for non-MP4/MOV or already-`hvc1` files.
+	static func patchOffsets(for url: URL) -> [Int64] {
+		let ext = url.pathExtension.lowercased()
+		guard ext == "mp4" || ext == "mov" || ext == "m4v" else { return [] }
+		guard let sizeValue = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+		      let fh = try? FileHandle(forReadingFrom: url) else { return [] }
+		defer { try? fh.close() }
+		let fileSize = Int64(sizeValue)
+		var offset: Int64 = 0
+		while offset + 8 <= fileSize {
+			guard (try? fh.seek(toOffset: UInt64(offset))) != nil,
+			      let header = try? fh.read(upToCount: 16), header.count >= 8 else { break }
+			let size32 = be32(header, 0)
+			let type = String(bytes: header[4..<8], encoding: .ascii) ?? ""
+			var boxSize = Int64(size32)
+			if size32 == 1 {
+				guard header.count >= 16 else { break }
+				boxSize = Int64(be64(header, 8))
+			} else if size32 == 0 {
+				boxSize = fileSize - offset
+			}
+			guard boxSize >= 8 else { break }
+			if type == "moov" {
+				let length = Int(min(boxSize, 64 * 1024 * 1024))
+				guard (try? fh.seek(toOffset: UInt64(offset))) != nil,
+				      let moov = readExactly(fh, count: length) else { return [] }
+				var result: [Int64] = []
+				var searchStart = moov.startIndex
+				while let range = moov.range(of: stsd, in: searchStart..<moov.endIndex) {
+					let pos = moov.distance(from: moov.startIndex, to: range.lowerBound)
+					if pos + 20 <= moov.count {
+						let start = moov.index(range.lowerBound, offsetBy: 16)
+						let end = moov.index(start, offsetBy: 4)
+						if moov[start..<end] == hev1 {
+							result.append(offset + Int64(pos + 16))
+						}
+					}
+					searchStart = moov.index(after: range.lowerBound)
+				}
+				return result
+			}
+			offset += boxSize
+		}
+		return []
+	}
+
+	private static func be32(_ data: Data, _ offset: Int) -> UInt32 {
+		let base = data.startIndex + offset
+		return (UInt32(data[base]) << 24) | (UInt32(data[base + 1]) << 16)
+			| (UInt32(data[base + 2]) << 8) | UInt32(data[base + 3])
+	}
+
+	private static func be64(_ data: Data, _ offset: Int) -> UInt64 {
+		let base = data.startIndex + offset
+		var value: UInt64 = 0
+		for i in 0..<8 { value = (value << 8) | UInt64(data[base + i]) }
+		return value
+	}
+
+	private static func readExactly(_ fh: FileHandle, count: Int) -> Data? {
+		var data = Data()
+		data.reserveCapacity(count)
+		while data.count < count {
+			guard let chunk = try? fh.read(upToCount: count - data.count), !chunk.isEmpty else { return nil }
+			data.append(chunk)
+		}
+		return data
+	}
+
+	func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+	                    shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
+		if let info = loadingRequest.contentInformationRequest {
+			info.contentLength = fileSize
+			info.isByteRangeAccessSupported = true
+			info.contentType = UTType(filenameExtension: fileURL.pathExtension)?.identifier ?? "public.mpeg-4"
+		}
+		guard let dataRequest = loadingRequest.dataRequest else {
+			loadingRequest.finishLoading()
+			return true
+		}
+		let start = max(0, Int64(dataRequest.requestedOffset))
+		let end: Int64
+		if dataRequest.requestsAllDataToEndOfResource {
+			end = fileSize
+		} else {
+			let remaining = max(0, fileSize - start)
+			let requested = Int64(clamping: dataRequest.requestedLength)
+			end = start + min(requested, remaining)
+		}
+		let url = fileURL
+		let offsets = patchOffsets
+		DispatchQueue.global(qos: .userInitiated).async {
+			guard let fh = try? FileHandle(forReadingFrom: url) else {
+				loadingRequest.finishLoading(with: NSError(domain: "ImageViewer.VideoPatch", code: 1))
+				return
+			}
+			defer { try? fh.close() }
+			do { try fh.seek(toOffset: UInt64(start)) } catch {
+				loadingRequest.finishLoading(with: error)
+				return
+			}
+			var pos = start
+			let chunkSize = 4 * 1024 * 1024
+			while pos < end {
+				if loadingRequest.isCancelled { return }
+				let count = Int(min(Int64(chunkSize), end - pos))
+				guard let chunk = try? fh.read(upToCount: count), !chunk.isEmpty else { break }
+				var out = chunk
+				for off in offsets where off >= pos && off + 4 <= pos + Int64(out.count) {
+					let local = Int(off - pos)
+					out.replaceSubrange(local..<(local + 4), with: VideoTagPatchLoader.hvc1)
+				}
+				dataRequest.respond(with: out)
+				pos += Int64(out.count)
+			}
+			loadingRequest.finishLoading()
+		}
+		return true
+	}
+}
+
+/// An `AVURLAsset` wrapper that transparently fixes `hev1` → `hvc1` videos.
+/// Keep this handle alive (or the asset's resource loader loses its delegate).
+final class VideoAsset {
+	let asset: AVURLAsset
+	private let patchLoader: VideoTagPatchLoader?
+
+	init(url: URL) {
+		let offsets = VideoTagPatchLoader.patchOffsets(for: url)
+		guard !offsets.isEmpty,
+		      let loader = VideoTagPatchLoader(fileURL: url, patchOffsets: offsets) else {
+			asset = AVURLAsset(url: url)
+			patchLoader = nil
+			return
+		}
+		let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
+		var components = URLComponents()
+		components.scheme = "ivvideo"
+		components.host = "local"
+		components.path = "/\(UUID().uuidString).\(ext)"
+		let proxyURL = components.url ?? URL(string: "ivvideo://local/patched.mp4")!
+		let patched = AVURLAsset(url: proxyURL)
+		patched.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "com.local.imageviewer.video-patch"))
+		asset = patched
+		patchLoader = loader
+	}
+}
+
 // MARK: - ImageLoader
 
 enum ImageLoader {
@@ -125,14 +299,17 @@ enum ImageLoader {
 	/// Whether AVFoundation can actually decode this video.
 	/// Some MKV/AVI/WebM files are not readable by the system frameworks at all.
 	static func isPlayableVideo(_ url: URL) async -> Bool {
-		await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-			let asset = AVURLAsset(url: url)
+		let video = VideoAsset(url: url)
+		let asset = video.asset
+		return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
 			asset.loadValuesAsynchronously(forKeys: ["playable", "tracks"]) {
-				var error: NSError?
-				let loaded = asset.statusOfValue(forKey: "playable", error: &error) == .loaded
-				let playable = loaded && asset.isPlayable
-					&& asset.tracks.contains { $0.mediaType == .video }
-				cont.resume(returning: playable)
+				withExtendedLifetime(video) {
+					var error: NSError?
+					let loaded = asset.statusOfValue(forKey: "playable", error: &error) == .loaded
+					let playable = loaded && asset.isPlayable
+						&& asset.tracks.contains { $0.mediaType == .video }
+					cont.resume(returning: playable)
+				}
 			}
 		}
 	}
@@ -196,18 +373,20 @@ enum ImageLoader {
 
 	/// Extracts a poster frame from a video via AVFoundation. Blocking — call off the main thread.
 	private static func videoPosterFrame(for url: URL, maxPixelSize: CGFloat) -> CGImage? {
-		let asset = AVURLAsset(url: url)
-		let generator = AVAssetImageGenerator(asset: asset)
-		generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-		generator.appliesPreferredTrackTransform = true
-		generator.requestedTimeToleranceBefore = .zero
-		generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
-		// Some files have no decodable frame at t=0; try a short offset as a fallback.
-		for seconds in [0.0, 0.5, 2.0] {
-			let time = CMTime(seconds: seconds, preferredTimescale: 600)
-			if let cg = try? generator.copyCGImage(at: time, actualTime: nil) { return cg }
+		let video = VideoAsset(url: url)
+		return withExtendedLifetime(video) {
+			let generator = AVAssetImageGenerator(asset: video.asset)
+			generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+			generator.appliesPreferredTrackTransform = true
+			generator.requestedTimeToleranceBefore = .zero
+			generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+			// Some files have no decodable frame at t=0; try a short offset as a fallback.
+			for seconds in [0.0, 0.5, 2.0] {
+				let time = CMTime(seconds: seconds, preferredTimescale: 600)
+				if let cg = try? generator.copyCGImage(at: time, actualTime: nil) { return cg }
+			}
+			return nil
 		}
-		return nil
 	}
 
 	static func fullImage(for url: URL) async -> NSImage? {
@@ -231,11 +410,13 @@ enum ImageLoader {
 				size = CGSize(width: w, height: h)
 			} else if FolderScanner.isVideo(url) {
 				// Video track dimensions (needed for masonry layout aspect ratios).
-				let asset = AVURLAsset(url: url)
-				if let track = asset.tracks.first(where: { $0.mediaType == .video }) {
-					let natural = track.naturalSize.applying(track.preferredTransform)
-					let s = CGSize(width: abs(natural.width), height: abs(natural.height))
-					if s.width > 0, s.height > 0 { size = s }
+				let video = VideoAsset(url: url)
+				withExtendedLifetime(video) {
+					if let track = video.asset.tracks.first(where: { $0.mediaType == .video }) {
+						let natural = track.naturalSize.applying(track.preferredTransform)
+						let s = CGSize(width: abs(natural.width), height: abs(natural.height))
+						if s.width > 0, s.height > 0 { size = s }
+					}
 				}
 				// Containers AVFoundation cannot open: ask ffprobe.
 				if size == nil { size = ffprobePixelSize(for: url) }

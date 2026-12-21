@@ -61,7 +61,9 @@ extension FolderScanner {
                 .contentsOfDirectory(
                     at: directory,
                     includingPropertiesForKeys: [.isRegularFileKey],
-                    options: .skipsHiddenFiles
+                    // Hidden folders/files are intentionally included: users keep
+                    // real libraries inside dot-folders (e.g. .hidden).
+                    options: []
                 )
             else { return [] }
 
@@ -76,8 +78,8 @@ extension FolderScanner {
     private static func scanRecursive(directory: URL) -> [URL] {
         guard let enumerator = FileManager.default.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .isHiddenKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsPackageDescendants]
         ) else { return [] }
 
         var results: [URL] = []

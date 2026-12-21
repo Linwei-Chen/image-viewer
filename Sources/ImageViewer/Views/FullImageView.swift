@@ -606,6 +606,7 @@ struct VideoPlayerHost: NSViewRepresentable {
 
 	final class Coordinator {
 		var player: AVPlayer?
+		var videoAsset: VideoAsset?
 		var statusObservation: NSKeyValueObservation?
 	}
 
@@ -644,7 +645,8 @@ struct VideoPlayerHost: NSViewRepresentable {
 	}
 
 	func makeNSView(context: Context) -> AVPlayerView {
-		let player = AVPlayer(url: url)
+		let video = VideoAsset(url: url)
+		let player = AVPlayer(playerItem: AVPlayerItem(asset: video.asset))
 		let view = AutoGravityPlayerView()
 		view.player = player
 		// Inline (docked, always visible) instead of floating: the floating bar
@@ -654,6 +656,7 @@ struct VideoPlayerHost: NSViewRepresentable {
 		view.controlsStyle = .inline
 		view.videoGravity = .resizeAspect
 		view.autoresizingMask = [.width, .height]
+		context.coordinator.videoAsset = video
 		context.coordinator.player = player
 		observeReadiness(player, view: view, coordinator: context.coordinator)
 		state.activeVideoPlayer = player
@@ -666,8 +669,10 @@ struct VideoPlayerHost: NSViewRepresentable {
 		if currentAssetURL != url {
 			context.coordinator.player?.pause()
 			context.coordinator.statusObservation?.invalidate()
-			let player = AVPlayer(url: url)
+			let video = VideoAsset(url: url)
+			let player = AVPlayer(playerItem: AVPlayerItem(asset: video.asset))
 			nsView.player = player
+			context.coordinator.videoAsset = video
 			context.coordinator.player = player
 			observeReadiness(player, view: nsView, coordinator: context.coordinator)
 			state.activeVideoPlayer = player
@@ -685,6 +690,8 @@ struct VideoPlayerHost: NSViewRepresentable {
 		coordinator.statusObservation?.invalidate()
 		coordinator.statusObservation = nil
 		nsView.player = nil
+		coordinator.player = nil
+		coordinator.videoAsset = nil
 	}
 }
 

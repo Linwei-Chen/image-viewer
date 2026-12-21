@@ -216,10 +216,6 @@ final class AppState: ObservableObject {
     private var _availableFileTypes: [String]? = nil
     private(set) var currentFolder: URL?
 
-    /// (systemUptime, deltaY) of the last synthetic scroll event posted by the
-    /// gallery accelerator — used to recognize and pass through our own event.
-    private var lastFastScrollPost: (TimeInterval, CGFloat) = (0, .greatestFiniteMagnitude)
-
     private var keyMonitor: Any?
     private var scrollMonitor: Any?
     private var magnifyMonitor: Any?
@@ -931,31 +927,14 @@ final class AppState: ObservableObject {
             // Gallery: accelerate mouse-wheel scrolling so huge libraries can be
             // traversed quickly (×5). Trackpad (precise) deltas pass through —
             // swipes are already fast — and Option+wheel stays 1:1 for precision.
-            // Our own reposted event is recognized by (time window + delta match)
-            // and passed through, so it is never accelerated twice.
             if self.viewMode == .gallery,
                !event.hasPreciseScrollingDeltas,
                event.scrollingDeltaY != 0,
                !event.modifierFlags.contains(.option),
                self.associatedWindow == nil || event.window == self.associatedWindow {
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - self.lastFastScrollPost.0 < 1.0,
-                   abs(event.scrollingDeltaY - self.lastFastScrollPost.1) < 0.5 {
-                    return event   // the event we reposted below — let it through
+                return MainActor.assumeIsolated {
+                    self.forwardAcceleratedGalleryScroll(event) ? nil : event
                 }
-                let dy = event.scrollingDeltaY * 5
-                let dx = event.scrollingDeltaX * 5
-                if let src = CGEventSource(stateID: .combinedSessionState),
-                   let cg = CGEvent(scrollWheelEvent2Source: src, units: .pixel,
-                                    wheelCount: 2,
-                                    wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
-                    let mouse = NSEvent.mouseLocation
-                    let topH = NSScreen.screens.first?.frame.height ?? 0
-                    cg.location = CGPoint(x: mouse.x, y: topH - mouse.y)
-                    cg.post(tap: .cghidEventTap)
-                    self.lastFastScrollPost = (now, dy)
-                }
-                return nil
             }
 
             guard self.viewMode == .fullImage else { return event }
@@ -999,6 +978,33 @@ final class AppState: ObservableObject {
             }
             return nil
         }
+    }
+
+    /// Accelerates a non-precise wheel event by scrolling the gallery's
+    /// NSScrollView directly (×5 the normal 20 pt per line). Deliberately never
+    /// posts to the system event tap: synthetic global scroll events are seen by
+    /// this same monitor again, which can loop and flood all input.
+    @MainActor
+    private func forwardAcceleratedGalleryScroll(_ event: NSEvent) -> Bool {
+        guard let window = event.window ?? associatedWindow,
+              let contentView = window.contentView else { return false }
+        let point = contentView.convert(event.locationInWindow, from: nil)
+        guard let hit = contentView.hitTest(point),
+              let scrollView = hit.enclosingScrollView else { return false }
+        let clipView = scrollView.contentView
+        let visible = clipView.bounds
+        let pointsPerLine: CGFloat = 20 * 5
+        let proposed = NSRect(
+            x: visible.origin.x - event.scrollingDeltaX * pointsPerLine,
+            y: visible.origin.y - event.scrollingDeltaY * pointsPerLine,
+            width: visible.width,
+            height: visible.height
+        )
+        let target = clipView.constrainBoundsRect(proposed)
+        guard target.origin != visible.origin else { return true }
+        clipView.scroll(to: target.origin)
+        scrollView.reflectScrolledClipView(clipView)
+        return true
     }
 
     @MainActor
