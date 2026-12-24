@@ -1004,7 +1004,9 @@ final class AppState: ObservableObject {
         guard target.origin != visible.origin else { return true }
         clipView.scroll(to: target.origin)
         scrollView.reflectScrolledClipView(clipView)
-        return true
+        // If the direct scroll did not move the clip view for any reason, let
+        // the original event through so normal scrolling still works.
+        return clipView.bounds.origin != visible.origin
     }
 
     @MainActor

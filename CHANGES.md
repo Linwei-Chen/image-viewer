@@ -43,6 +43,10 @@ Feature additions made in this fork (2026-12):
   poster thumbnails. AVFoundation refuses `hev1`; the app serves the file
   through a resource loader that rewrites the sample-entry fourcc to `hvc1`
   on the fly — no copy and no modification of the original file.
+- 8K galleries: video poster extraction is limited to two concurrent decodes
+  (opening dozens of 8K HEVC sessions at once stalled AVFoundation), and
+  posters are taken ~2 s in rather than at t=0, which was often a black
+  fade-in frame.
 - Videos are scanned and shown alongside images
   (mp4, mov, m4v, avi, mkv, webm, mpg, mpeg, 3gp) with a play badge and
   poster-frame thumbnails.

@@ -264,13 +264,41 @@ final class VideoAsset {
 	}
 }
 
+/// Video thumbnails run through a small concurrency gate: AVFoundation can
+/// stall when many high-resolution HEVC decoder sessions are opened at once.
+/// Image thumbnails are unaffected.
+private actor VideoThumbnailGate {
+	static let shared = VideoThumbnailGate()
+	private let limit = 2
+	private var active = 0
+	private var waiters: [CheckedContinuation<Void, Never>] = []
+
+	func acquire() async {
+		if active < limit {
+			active += 1
+			return
+		}
+		await withCheckedContinuation { waiters.append($0) }
+	}
+
+	func release() {
+		if waiters.isEmpty {
+			active -= 1
+		} else {
+			waiters.removeFirst().resume()
+		}
+	}
+}
+
 // MARK: - ImageLoader
 
 enum ImageLoader {
 	static func thumbnail(for url: URL, size: CGFloat) async -> NSImage? {
 		let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
 		if let cached = ThumbnailCache.shared.get(url, size: size, modificationDate: mtime) { return cached }
-		return await Task.detached(priority: .userInitiated) {
+		let isVideo = FolderScanner.isVideo(url)
+		if isVideo { await VideoThumbnailGate.shared.acquire() }
+		let img = await Task.detached(priority: .userInitiated) { () -> NSImage? in
 			// ImageIO also yields a poster frame for MP4/MOV, so try it for everything first.
 			var cgImg: CGImage?
 			if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
@@ -282,11 +310,11 @@ enum ImageLoader {
 				cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
 			}
 			// Containers ImageIO cannot read (MKV/AVI/WebM…) fall back to AVFoundation.
-			if cgImg == nil, FolderScanner.isVideo(url) {
+			if cgImg == nil, isVideo {
 				cgImg = videoPosterFrame(for: url, maxPixelSize: size)
 			}
 			// …and to ffmpeg for containers AVFoundation also refuses to open.
-			if cgImg == nil, FolderScanner.isVideo(url) {
+			if cgImg == nil, isVideo {
 				cgImg = ffmpegPosterFrame(for: url)
 			}
 			guard let cgImg else { return nil }
@@ -294,6 +322,8 @@ enum ImageLoader {
 			ThumbnailCache.shared.set(url, size: size, modificationDate: mtime, image: img)
 			return img
 		}.value
+		if isVideo { await VideoThumbnailGate.shared.release() }
+		return img
 	}
 
 	/// Whether AVFoundation can actually decode this video.
@@ -348,9 +378,9 @@ enum ImageLoader {
 		let out = FileManager.default.temporaryDirectory
 			.appendingPathComponent("ivposter-\(UUID().uuidString).png")
 		defer { try? FileManager.default.removeItem(at: out) }
-		// -vf scale=-2:360 keeps the aspect ratio at thumbnail-ish height (no commas → no escaping).
-		guard runTool(ffmpeg, ["-hide_banner", "-loglevel", "error", "-i", url.path,
-		                       "-frames:v", "1", "-vf", "scale=-2:360", "-y", out.path],
+		guard runTool(ffmpeg, ["-hide_banner", "-loglevel", "error", "-threads", "2",
+		                       "-i", url.path, "-frames:v", "1",
+		                       "-vf", "scale=-2:360", "-y", out.path],
 		              timeout: 15) != nil else { return nil }
 		guard let img = NSImage(contentsOf: out) else { return nil }
 		return img.cgImage(forProposedRect: nil, context: nil, hints: nil)
@@ -380,8 +410,9 @@ enum ImageLoader {
 			generator.appliesPreferredTrackTransform = true
 			generator.requestedTimeToleranceBefore = .zero
 			generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
-			// Some files have no decodable frame at t=0; try a short offset as a fallback.
-			for seconds in [0.0, 0.5, 2.0] {
+			// Prefer a moment slightly into the clip: t=0 is often a black/fade-in
+			// frame. Fall back to earlier times for very short clips.
+			for seconds in [2.0, 0.5, 0.0] {
 				let time = CMTime(seconds: seconds, preferredTimescale: 600)
 				if let cg = try? generator.copyCGImage(at: time, actualTime: nil) { return cg }
 			}
@@ -410,13 +441,14 @@ enum ImageLoader {
 				size = CGSize(width: w, height: h)
 			} else if FolderScanner.isVideo(url) {
 				// Video track dimensions (needed for masonry layout aspect ratios).
-				let video = VideoAsset(url: url)
-				withExtendedLifetime(video) {
-					if let track = video.asset.tracks.first(where: { $0.mediaType == .video }) {
-						let natural = track.naturalSize.applying(track.preferredTransform)
-						let s = CGSize(width: abs(natural.width), height: abs(natural.height))
-						if s.width > 0, s.height > 0 { size = s }
-					}
+				// Plain AVURLAsset suffices: track metadata loads even for hev1
+				// files AVFoundation refuses to play (routing it through the
+				// patched resource loader would make header probing very slow).
+				let asset = AVURLAsset(url: url)
+				if let track = asset.tracks.first(where: { $0.mediaType == .video }) {
+					let natural = track.naturalSize.applying(track.preferredTransform)
+					let s = CGSize(width: abs(natural.width), height: abs(natural.height))
+					if s.width > 0, s.height > 0 { size = s }
 				}
 				// Containers AVFoundation cannot open: ask ffprobe.
 				if size == nil { size = ffprobePixelSize(for: url) }
