@@ -60,6 +60,7 @@ final class ThumbnailDiskCache: @unchecked Sendable {
 	static let byteLimit: Int64 = 1_073_741_824   // 1 GB
 
 	private let directory: URL
+	var directoryURL: URL { directory }
 	private let queue = DispatchQueue(label: "com.local.imageviewer.thumbnail-disk-cache", qos: .utility)
 	private var sizes: [String: Int64] = [:]
 	private var dates: [String: Date] = [:]

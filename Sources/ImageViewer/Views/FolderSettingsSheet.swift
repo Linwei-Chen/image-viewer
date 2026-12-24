@@ -1,9 +1,11 @@
 import SwiftUI
+import AppKit
 
 struct FolderSettingsSheet: View {
 	@EnvironmentObject var state: AppState
 	@Environment(\.dismiss) private var dismiss
 	@State private var isDisablingLock = false
+	@State private var cacheBytes: Int64 = 0
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 0) {
@@ -100,9 +102,44 @@ struct FolderSettingsSheet: View {
 			}
 			.padding(16)
 
+			Divider()
+
+			VStack(alignment: .leading, spacing: 10) {
+				Text("Thumbnail Cache")
+					.font(.caption)
+					.foregroundStyle(.secondary)
+					.textCase(.uppercase)
+
+				HStack(spacing: 10) {
+					Text("\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) / 1 GB")
+						.font(.system(size: 12))
+					Spacer(minLength: 8)
+					Button("Show in Finder") {
+						NSWorkspace.shared.activateFileViewerSelecting([ThumbnailDiskCache.shared.directoryURL])
+					}
+					.font(.caption)
+					Button("Clear") {
+						ImageLoader.clearAllCaches()
+						ThumbnailDiskCache.shared.clearAll()
+						cacheBytes = ThumbnailDiskCache.shared.totalSize()
+					}
+					.font(.caption)
+				}
+
+				Text(ThumbnailDiskCache.shared.directoryURL.path)
+					.font(.caption2)
+					.foregroundStyle(.tertiary)
+					.lineLimit(1)
+					.truncationMode(.middle)
+					.textSelection(.enabled)
+					.help(ThumbnailDiskCache.shared.directoryURL.path)
+			}
+			.padding(16)
+
 			Spacer(minLength: 0)
 		}
 		.frame(width: 340)
+		.task { cacheBytes = ThumbnailDiskCache.shared.totalSize() }
 		.fixedSize(horizontal: false, vertical: true)
 		.padding(.bottom, 16)
 	}

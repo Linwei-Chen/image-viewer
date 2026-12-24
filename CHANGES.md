@@ -48,9 +48,11 @@ Feature additions made in this fork (2026-12):
   posters are taken ~2 s in rather than at t=0, which was often a black
   fade-in frame.
 - Thumbnail disk cache: generated thumbnails are stored under
-  `~/Library/Caches/<bundle-id>/Thumbnails` (keyed by path + size + mtime),
-  with least-recently-used eviction capped at **1 GB**. Warm launches show
-  cached thumbnails immediately; memory cache stays small (400 items).
+  `~/Library/Caches/com.local.imageviewer/Thumbnails` (keyed by path + size +
+  mtime), with least-recently-used eviction capped at **1 GB**. Warm launches
+  show cached thumbnails immediately; memory cache stays small (400 items).
+  Folder Settings shows the current cache size and path, with "Show in Finder"
+  and "Clear" buttons.
 - `hev1` MP4/MOV files whose `moov` box sits at the end of the file are now
   served as a virtual faststart file (moov moved to the front in memory and
   `stco`/`co64` chunk offsets adjusted), so AVFoundation no longer streams a
