@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -49,6 +50,116 @@ private final class ThumbnailCache: @unchecked Sendable {
 	func removeAll() { cache.removeAllObjects() }
 }
 
+// MARK: - Persistent thumbnail cache (1 GB cap)
+
+/// Disk cache for thumbnails so large 8K galleries do not need to be decoded
+/// again on every launch. Files are named by a SHA-256 of (path, size, mtime)
+/// and total size is capped at 1 GB with least-recently-used eviction.
+final class ThumbnailDiskCache: @unchecked Sendable {
+	static let shared = ThumbnailDiskCache()
+	static let byteLimit: Int64 = 1_073_741_824   // 1 GB
+
+	private let directory: URL
+	private let queue = DispatchQueue(label: "com.local.imageviewer.thumbnail-disk-cache", qos: .utility)
+	private var sizes: [String: Int64] = [:]
+	private var dates: [String: Date] = [:]
+	private var totalBytes: Int64 = 0
+	private var indexLoaded = false
+
+	private init() {
+		let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+			?? URL(fileURLWithPath: NSTemporaryDirectory())
+		let bundle = Bundle.main.bundleIdentifier ?? "com.local.imageviewer"
+		directory = caches.appendingPathComponent(bundle, isDirectory: true)
+			.appendingPathComponent("Thumbnails", isDirectory: true)
+	}
+
+	static func key(for url: URL, size: CGFloat, modificationDate: Date?) -> String {
+		let mtime = modificationDate?.timeIntervalSince1970 ?? 0
+		let input = "\(url.path)|\(Int(size.rounded()))|\(Int64(mtime))"
+		let digest = SHA256.hash(data: Data(input.utf8))
+		return digest.map { String(format: "%02x", $0) }.joined() + ".jpg"
+	}
+
+	func image(forKey key: String) -> NSImage? {
+		queue.sync {
+			loadIndexLocked()
+			let url = directory.appendingPathComponent(key)
+			guard let data = try? Data(contentsOf: url), let image = NSImage(data: data) else {
+				if sizes[key] != nil { removeLocked(key) }
+				return nil
+			}
+			// Touch in the in-memory LRU index.
+			dates[key] = Date()
+			return image
+		}
+	}
+
+	func store(cgImage: CGImage, forKey key: String) {
+		let rep = NSBitmapImageRep(cgImage: cgImage)
+		guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else { return }
+		queue.async {
+			self.loadIndexLocked()
+			do {
+				try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+				try data.write(to: self.directory.appendingPathComponent(key), options: .atomic)
+			} catch { return }
+			let newSize = Int64(data.count)
+			let oldSize = self.sizes[key] ?? 0
+			self.sizes[key] = newSize
+			self.dates[key] = Date()
+			self.totalBytes += newSize - oldSize
+			self.evictIfNeededLocked()
+		}
+	}
+
+	func totalSize() -> Int64 {
+		queue.sync { loadIndexLocked(); return totalBytes }
+	}
+
+	func clearAll() {
+		queue.sync {
+			loadIndexLocked()
+			for key in sizes.keys { try? FileManager.default.removeItem(at: directory.appendingPathComponent(key)) }
+			sizes.removeAll(); dates.removeAll(); totalBytes = 0
+		}
+	}
+
+	private func loadIndexLocked() {
+		guard !indexLoaded else { return }
+		indexLoaded = true
+		try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		guard let urls = try? FileManager.default.contentsOfDirectory(
+			at: directory,
+			includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+			options: [.skipsHiddenFiles]
+		) else { return }
+		for url in urls {
+			guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+			      let size = values.fileSize else { continue }
+			let key = url.lastPathComponent
+			sizes[key] = Int64(size)
+			dates[key] = values.contentModificationDate ?? .distantPast
+			totalBytes += Int64(size)
+		}
+		if totalBytes > Self.byteLimit { evictIfNeededLocked() }
+	}
+
+	private func removeLocked(_ key: String) {
+		try? FileManager.default.removeItem(at: directory.appendingPathComponent(key))
+		if let size = sizes.removeValue(forKey: key) { totalBytes -= size }
+		dates[key] = nil
+	}
+
+	private func evictIfNeededLocked() {
+		guard totalBytes > Self.byteLimit else { return }
+		for (key, _) in dates.sorted(by: { $0.value < $1.value }) {
+			if totalBytes <= Self.byteLimit { break }
+			removeLocked(key)
+		}
+	}
+}
+
 // MARK: - Full-image cache (prev/current/next + a few extras)
 
 private final class FullImageCache: @unchecked Sendable {
@@ -93,73 +204,191 @@ private final class MetadataCache: @unchecked Sendable {
 
 // MARK: - HEVC `hev1` compatibility
 
-/// AVFoundation refuses MP4/MOV files whose HEVC sample entry is tagged `hev1`
-/// (many 8K HEVC downloads): it reports `isPlayable == false` and a zero
-/// presentation size even though the same bitstream plays as `hvc1`. This
-/// resource-loader delegate serves the file bytes with just those fourcc
-/// bytes rewritten on the fly — no copy, no modification of the original.
+/// Serves an MP4/MOV file to AVFoundation with two fixes applied in memory:
+/// 1. The HEVC sample-entry fourcc `hev1` is rewritten to `hvc1` (AVFoundation
+///    refuses `hev1` videos — common among 8K downloads).
+/// 2. If the `moov` box sits at the end of the file (not "faststart"), it is
+///    moved to the front and every `stco`/`co64` chunk offset is adjusted so
+///    AVFoundation can read headers without streaming the whole multi-GB file.
+/// Nothing is copied or written; reads are served on demand through
+/// AVAssetResourceLoader.
 final class VideoTagPatchLoader: NSObject, AVAssetResourceLoaderDelegate {
-	static let hvc1 = Data("hvc1".utf8)
-	static let hev1 = Data("hev1".utf8)
-	static let stsd = Data("stsd".utf8)
-
-	let fileURL: URL
-	let fileSize: Int64
-	let patchOffsets: [Int64]
-
-	init?(fileURL: URL, patchOffsets: [Int64]) {
-		guard let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-		      size > 0 else { return nil }
-		self.fileURL = fileURL
-		self.fileSize = Int64(size)
-		self.patchOffsets = patchOffsets
+	private struct Box {
+		let type: String
+		let offset: Int64
+		let size: Int64
+	}
+	private struct Segment {
+		let virtualStart: Int64
+		let virtualEnd: Int64
+		let originalStart: Int64?
+		let data: Data?
 	}
 
-	/// Byte offsets of `hev1` sample-entry fourccs inside the `moov` box's
-	/// `stsd` boxes. Empty for non-MP4/MOV or already-`hvc1` files.
-	static func patchOffsets(for url: URL) -> [Int64] {
-		let ext = url.pathExtension.lowercased()
-		guard ext == "mp4" || ext == "mov" || ext == "m4v" else { return [] }
-		guard let sizeValue = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-		      let fh = try? FileHandle(forReadingFrom: url) else { return [] }
+	private let fileURL: URL
+	private let virtualSize: Int64
+	private let segments: [Segment]
+
+	/// Parses the file and prepares the virtualized layout. Returns nil for
+	/// non-MP4/MOV files, files already tagged `hvc1`, or malformed files.
+	init?(fileURL: URL) {
+		let ext = fileURL.pathExtension.lowercased()
+		guard ext == "mp4" || ext == "mov" || ext == "m4v" else { return nil }
+		guard let attrs = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+		      let sizeValue = attrs.fileSize, sizeValue > 0,
+		      let fh = try? FileHandle(forReadingFrom: fileURL) else { return nil }
 		defer { try? fh.close() }
 		let fileSize = Int64(sizeValue)
+
+		var boxes: [Box] = []
 		var offset: Int64 = 0
 		while offset + 8 <= fileSize {
 			guard (try? fh.seek(toOffset: UInt64(offset))) != nil,
 			      let header = try? fh.read(upToCount: 16), header.count >= 8 else { break }
-			let size32 = be32(header, 0)
+			let size32 = Self.be32(header, 0)
 			let type = String(bytes: header[4..<8], encoding: .ascii) ?? ""
 			var boxSize = Int64(size32)
 			if size32 == 1 {
 				guard header.count >= 16 else { break }
-				boxSize = Int64(be64(header, 8))
+				boxSize = Int64(Self.be64(header, 8))
 			} else if size32 == 0 {
 				boxSize = fileSize - offset
 			}
-			guard boxSize >= 8 else { break }
-			if type == "moov" {
-				let length = Int(min(boxSize, 64 * 1024 * 1024))
-				guard (try? fh.seek(toOffset: UInt64(offset))) != nil,
-				      let moov = readExactly(fh, count: length) else { return [] }
-				var result: [Int64] = []
-				var searchStart = moov.startIndex
-				while let range = moov.range(of: stsd, in: searchStart..<moov.endIndex) {
-					let pos = moov.distance(from: moov.startIndex, to: range.lowerBound)
-					if pos + 20 <= moov.count {
-						let start = moov.index(range.lowerBound, offsetBy: 16)
-						let end = moov.index(start, offsetBy: 4)
-						if moov[start..<end] == hev1 {
-							result.append(offset + Int64(pos + 16))
-						}
-					}
-					searchStart = moov.index(after: range.lowerBound)
-				}
-				return result
-			}
+			guard boxSize >= 8, offset + boxSize <= fileSize else { break }
+			boxes.append(Box(type: type, offset: offset, size: boxSize))
 			offset += boxSize
 		}
-		return []
+		guard let moovIndex = boxes.firstIndex(where: { $0.type == "moov" }) else { return nil }
+		let moovBox = boxes[moovIndex]
+		guard moovBox.size <= 64 * 1024 * 1024,
+		      (try? fh.seek(toOffset: UInt64(moovBox.offset))) != nil,
+		      let moovData = Self.readExactly(fh, count: Int(moovBox.size)),
+		      moovData.count == Int(moovBox.size) else { return nil }
+
+		// Sample-entry layout inside stsd: "stsd"(4) version/flags(4)
+		// entry_count(4) size(4) format(4) — format is 16 bytes after "stsd".
+		var fourccOffsets: [Int] = []
+		var searchStart = moovData.startIndex
+		while let range = moovData.range(of: Data("stsd".utf8), in: searchStart..<moovData.endIndex) {
+			let pos = moovData.distance(from: moovData.startIndex, to: range.lowerBound)
+			if pos + 20 <= moovData.count {
+				let start = moovData.index(range.lowerBound, offsetBy: 16)
+				let end = moovData.index(start, offsetBy: 4)
+				if moovData[start..<end] == Data("hev1".utf8) {
+					fourccOffsets.append(pos + 16)
+				}
+			}
+			searchStart = moovData.index(after: range.lowerBound)
+		}
+		guard !fourccOffsets.isEmpty else { return nil }
+
+		// Virtual order: ftyp first (if present), then moov, then the rest.
+		var order: [Int] = []
+		if let ftypIndex = boxes.firstIndex(where: { $0.type == "ftyp" }) { order.append(ftypIndex) }
+		order.append(moovIndex)
+		for index in boxes.indices where !order.contains(index) { order.append(index) }
+		var newOffsets = [Int64](repeating: 0, count: boxes.count)
+		var cursor: Int64 = 0
+		for index in order {
+			newOffsets[index] = cursor
+			cursor += boxes[index].size
+		}
+		let virtualSize = cursor
+
+		func remap(_ old: Int64) -> Int64? {
+			for (index, box) in boxes.enumerated() where old >= box.offset && old < box.offset + box.size {
+				if index == moovIndex { return nil }
+				return newOffsets[index] + (old - box.offset)
+			}
+			return nil
+		}
+
+		var bytes = [UInt8](moovData)
+		for patchOffset in fourccOffsets where patchOffset + 4 <= bytes.count {
+			bytes.replaceSubrange(patchOffset..<(patchOffset + 4), with: [0x68, 0x76, 0x63, 0x31]) // "hvc1"
+		}
+		guard Self.adjustChunkOffsets(in: &bytes, remap: remap) else { return nil }
+		let patchedMoov = Data(bytes)
+
+		var built: [Segment] = []
+		for index in order {
+			let box = boxes[index]
+			let vStart = newOffsets[index]
+			if index == moovIndex {
+				built.append(Segment(virtualStart: vStart, virtualEnd: vStart + Int64(patchedMoov.count),
+				                     originalStart: nil, data: patchedMoov))
+			} else {
+				built.append(Segment(virtualStart: vStart, virtualEnd: vStart + box.size,
+				                     originalStart: box.offset, data: nil))
+			}
+		}
+		self.fileURL = fileURL
+		self.virtualSize = virtualSize
+		self.segments = built
+	}
+
+	private static let containerTypes: Set<String> = [
+		"moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "udta", "mvex", "moof", "traf"
+	]
+
+	private static func adjustChunkOffsets(in bytes: inout [UInt8], remap: (Int64) -> Int64?) -> Bool {
+		func be32(_ i: Int) -> UInt32 {
+			(UInt32(bytes[i]) << 24) | (UInt32(bytes[i + 1]) << 16)
+				| (UInt32(bytes[i + 2]) << 8) | UInt32(bytes[i + 3])
+		}
+		func be64(_ i: Int) -> UInt64 {
+			var value: UInt64 = 0
+			for k in 0..<8 { value = (value << 8) | UInt64(bytes[i + k]) }
+			return value
+		}
+		func put32(_ i: Int, _ v: UInt32) {
+			bytes[i] = UInt8((v >> 24) & 255); bytes[i + 1] = UInt8((v >> 16) & 255)
+			bytes[i + 2] = UInt8((v >> 8) & 255); bytes[i + 3] = UInt8(v & 255)
+		}
+		func put64(_ i: Int, _ v: UInt64) {
+			for k in 0..<8 { bytes[i + k] = UInt8((v >> (56 - k * 8)) & 255) }
+		}
+		func walk(_ start: Int, _ end: Int) -> Bool {
+			var p = start
+			while p + 8 <= end {
+				let size32 = Int(be32(p))
+				let type = String(bytes: bytes[(p + 4)..<(p + 8)], encoding: .ascii) ?? ""
+				var header = 8
+				var boxSize = size32
+				if size32 == 1 {
+					guard p + 16 <= end else { return false }
+					let s = be64(p + 8)
+					guard s <= UInt64(Int.max) else { return false }
+					boxSize = Int(s); header = 16
+				} else if size32 == 0 {
+					boxSize = end - p
+				}
+				guard boxSize >= header, p + boxSize <= end else { return false }
+				if type == "stco" || type == "co64" {
+					guard p + 16 <= p + boxSize else { return false }
+					let count = Int(be32(p + 12))
+					let entrySize = type == "stco" ? 4 : 8
+					guard count >= 0, p + 16 + count * entrySize <= p + boxSize else { return false }
+					for i in 0..<count {
+						let entry = p + 16 + i * entrySize
+						if type == "stco" {
+							let old = Int64(be32(entry))
+							guard let mapped = remap(old), mapped >= 0, mapped <= Int64(UInt32.max) else { return false }
+							put32(entry, UInt32(mapped))
+						} else {
+							let old = be64(entry)
+							guard old <= UInt64(Int64.max), let mapped = remap(Int64(old)), mapped >= 0 else { return false }
+							put64(entry, UInt64(mapped))
+						}
+					}
+				} else if containerTypes.contains(type) {
+					if !walk(p + header, p + boxSize) { return false }
+				}
+				p += boxSize
+			}
+			return p == end
+		}
+		return walk(0, bytes.count)
 	}
 
 	private static func be32(_ data: Data, _ offset: Int) -> UInt32 {
@@ -188,7 +417,7 @@ final class VideoTagPatchLoader: NSObject, AVAssetResourceLoaderDelegate {
 	func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
 	                    shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
 		if let info = loadingRequest.contentInformationRequest {
-			info.contentLength = fileSize
+			info.contentLength = virtualSize
 			info.isByteRangeAccessSupported = true
 			info.contentType = UTType(filenameExtension: fileURL.pathExtension)?.identifier ?? "public.mpeg-4"
 		}
@@ -199,35 +428,49 @@ final class VideoTagPatchLoader: NSObject, AVAssetResourceLoaderDelegate {
 		let start = max(0, Int64(dataRequest.requestedOffset))
 		let end: Int64
 		if dataRequest.requestsAllDataToEndOfResource {
-			end = fileSize
+			end = virtualSize
 		} else {
-			let remaining = max(0, fileSize - start)
+			let remaining = max(0, virtualSize - start)
 			let requested = Int64(clamping: dataRequest.requestedLength)
 			end = start + min(requested, remaining)
 		}
 		let url = fileURL
-		let offsets = patchOffsets
+		let segments = self.segments
 		DispatchQueue.global(qos: .userInitiated).async {
-			guard let fh = try? FileHandle(forReadingFrom: url) else {
-				loadingRequest.finishLoading(with: NSError(domain: "ImageViewer.VideoPatch", code: 1))
-				return
-			}
-			defer { try? fh.close() }
-			do { try fh.seek(toOffset: UInt64(start)) } catch {
-				loadingRequest.finishLoading(with: error)
-				return
-			}
+			var fh: FileHandle?
+			defer { try? fh?.close() }
+			var originalPos: Int64 = -1
 			var pos = start
-			let chunkSize = 4 * 1024 * 1024
+			let chunkSize = 1024 * 1024
 			while pos < end {
 				if loadingRequest.isCancelled { return }
-				let count = Int(min(Int64(chunkSize), end - pos))
-				guard let chunk = try? fh.read(upToCount: count), !chunk.isEmpty else { break }
-				var out = chunk
-				for off in offsets where off >= pos && off + 4 <= pos + Int64(out.count) {
-					let local = Int(off - pos)
-					out.replaceSubrange(local..<(local + 4), with: VideoTagPatchLoader.hvc1)
+				guard let seg = segments.first(where: { pos >= $0.virtualStart && pos < $0.virtualEnd }) else { break }
+				let limit = min(end, seg.virtualEnd)
+				let count = Int(min(Int64(chunkSize), limit - pos))
+				let out: Data?
+				if let memory = seg.data {
+					let local = Int(pos - seg.virtualStart)
+					let upper = min(local + count, memory.count)
+					out = local < upper ? memory.subdata(in: local..<upper) : nil
+				} else if let originalStart = seg.originalStart {
+					if fh == nil { fh = try? FileHandle(forReadingFrom: url) }
+					guard let fh else {
+						loadingRequest.finishLoading(with: NSError(domain: "ImageViewer.VideoPatch", code: 1))
+						return
+					}
+					let target = originalStart + (pos - seg.virtualStart)
+					if target != originalPos {
+						do { try fh.seek(toOffset: UInt64(target)) } catch {
+							loadingRequest.finishLoading(with: error)
+							return
+						}
+					}
+					out = try? fh.read(upToCount: count)
+					originalPos = target + Int64(out?.count ?? 0)
+				} else {
+					out = nil
 				}
+				guard let out, !out.isEmpty else { break }
 				dataRequest.respond(with: out)
 				pos += Int64(out.count)
 			}
@@ -237,16 +480,15 @@ final class VideoTagPatchLoader: NSObject, AVAssetResourceLoaderDelegate {
 	}
 }
 
-/// An `AVURLAsset` wrapper that transparently fixes `hev1` → `hvc1` videos.
-/// Keep this handle alive (or the asset's resource loader loses its delegate).
+/// An `AVURLAsset` wrapper that transparently fixes `hev1` → `hvc1` (and
+/// faststart layout) videos. Keep this handle alive (or the asset's resource
+/// loader loses its delegate).
 final class VideoAsset {
 	let asset: AVURLAsset
 	private let patchLoader: VideoTagPatchLoader?
 
 	init(url: URL) {
-		let offsets = VideoTagPatchLoader.patchOffsets(for: url)
-		guard !offsets.isEmpty,
-		      let loader = VideoTagPatchLoader(fileURL: url, patchOffsets: offsets) else {
+		guard let loader = VideoTagPatchLoader(fileURL: url) else {
 			asset = AVURLAsset(url: url)
 			patchLoader = nil
 			return
@@ -296,6 +538,15 @@ enum ImageLoader {
 	static func thumbnail(for url: URL, size: CGFloat) async -> NSImage? {
 		let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
 		if let cached = ThumbnailCache.shared.get(url, size: size, modificationDate: mtime) { return cached }
+		let diskKey = ThumbnailDiskCache.key(for: url, size: size, modificationDate: mtime)
+		// Persistent cache hit — decode off the main thread so a warm library appears instantly.
+		let diskImage = await Task.detached(priority: .userInitiated) {
+			ThumbnailDiskCache.shared.image(forKey: diskKey)
+		}.value
+		if let diskImage {
+			ThumbnailCache.shared.set(url, size: size, modificationDate: mtime, image: diskImage)
+			return diskImage
+		}
 		let isVideo = FolderScanner.isVideo(url)
 		if isVideo { await VideoThumbnailGate.shared.acquire() }
 		let img = await Task.detached(priority: .userInitiated) { () -> NSImage? in
@@ -318,6 +569,7 @@ enum ImageLoader {
 				cgImg = ffmpegPosterFrame(for: url)
 			}
 			guard let cgImg else { return nil }
+			ThumbnailDiskCache.shared.store(cgImage: cgImg, forKey: diskKey)
 			let img = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
 			ThumbnailCache.shared.set(url, size: size, modificationDate: mtime, image: img)
 			return img

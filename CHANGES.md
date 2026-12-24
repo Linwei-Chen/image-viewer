@@ -47,6 +47,14 @@ Feature additions made in this fork (2026-12):
   (opening dozens of 8K HEVC sessions at once stalled AVFoundation), and
   posters are taken ~2 s in rather than at t=0, which was often a black
   fade-in frame.
+- Thumbnail disk cache: generated thumbnails are stored under
+  `~/Library/Caches/<bundle-id>/Thumbnails` (keyed by path + size + mtime),
+  with least-recently-used eviction capped at **1 GB**. Warm launches show
+  cached thumbnails immediately; memory cache stays small (400 items).
+- `hev1` MP4/MOV files whose `moov` box sits at the end of the file are now
+  served as a virtual faststart file (moov moved to the front in memory and
+  `stco`/`co64` chunk offsets adjusted), so AVFoundation no longer streams a
+  multi-GB file just to reach the header.
 - Videos are scanned and shown alongside images
   (mp4, mov, m4v, avi, mkv, webm, mpg, mpeg, 3gp) with a play badge and
   poster-frame thumbnails.
